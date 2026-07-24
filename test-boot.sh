@@ -67,7 +67,10 @@ run_boot_test() {
         -device "$nic,netdev=n0" &
     QEMU_PID=$!
 
-    local markers=("Loaded ZFS" "DHCP successful" "SSH running on port 22")
+    # "ZFS pools" matches init's zpool-import output ("Imported ZFS pools" /
+    # "No ZFS pools found") - printed only when the zpool userland
+    # successfully talks to the loaded kernel module
+    local markers=("Loaded ZFS" "ZFS pools" "DHCP successful" "SSH running on port 22")
     local deadline=$((SECONDS + BOOT_TIMEOUT))
     local ok=0
     while [ "$SECONDS" -lt "$deadline" ]; do
