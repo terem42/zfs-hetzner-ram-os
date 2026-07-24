@@ -1,0 +1,29 @@
+#!/bin/sh
+# Shared shutdown cleanup for RAM OS: sync, export ZFS pools, unmount.
+# Called by /sbin/reboot and /sbin/poweroff, and by busybox init's
+# ::shutdown hook when reboot/poweroff signals reach init directly.
+
+echo ""
+echo "=== Shutting down ==="
+echo "Syncing filesystems..."
+sync
+
+# Export all ZFS pools first (cleanest way to unmount ZFS)
+if command -v zpool >/dev/null 2>&1; then
+    pools=$(zpool list -H -o name 2>/dev/null)
+    if [ -n "$pools" ]; then
+        echo "Exporting ZFS pools..."
+        for pool in $pools; do
+            zpool export "$pool" 2>/dev/null && echo "  Exported pool: $pool" || true
+        done
+    fi
+fi
+
+# Unmount all non-essential filesystems (reverse order)
+echo "Unmounting filesystems..."
+for mp in $(awk '{print $2}' /proc/mounts | grep -v -E '^/(proc|sys|dev|run|tmp|)$' | sort -r); do
+    umount "$mp" 2>/dev/null && echo "  Unmounted $mp" || true
+done
+
+sync
+echo "Shutdown cleanup complete."

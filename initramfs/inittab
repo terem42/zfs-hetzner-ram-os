@@ -1,0 +1,16 @@
+# /etc/inittab for RAM OS (busybox init)
+#
+# All one-time system setup (mounts, modules, network, ZFS import) happens in
+# /init before it execs busybox init; only supervised services live here.
+
+# Dropbear SSH - the lifeline of this system. Respawned if it ever dies.
+::respawn:/sbin/dropbear-run
+
+# Console shell (press Enter on the console to activate; respawns on exit)
+::askfirst:-/bin/cttyhack /bin/sh -l
+
+# Ctrl+Alt+Del on the console triggers a safe reboot
+::ctrlaltdel:/sbin/reboot
+
+# Cleanup hook for busybox reboot/poweroff signals sent to init
+::shutdown:/sbin/ramos-shutdown
