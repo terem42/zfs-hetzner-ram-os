@@ -13,11 +13,36 @@ fi
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# The build always runs inside the Ubuntu builder container (see Dockerfile),
+# which guarantees a predictable userland and kernel regardless of the host
+# distro. Native builds are not supported.
+if [ ! -f /.dockerenv ] && [ ! -f /run/.containerenv ]; then
+    echo "[!] This script must run inside the builder container."
+    echo "    Use: sudo ./build-in-container.sh"
+    exit 1
+fi
+
+OUTPUT_DIR="${OUTPUT_DIR:-/output}"
+
 # Configuration
-KERNEL_VERSION=$(uname -r)
+# Kernel selection: KERNEL_VERSION env override, otherwise the newest kernel
+# installed in the builder image (uname -r reports the host kernel here).
+if [ -z "${KERNEL_VERSION:-}" ]; then
+    KERNEL_VERSION=""
+    for candidate in $(ls -1 /lib/modules 2>/dev/null | sort -V -r); do
+        if [ -f "/boot/vmlinuz-$candidate" ]; then
+            KERNEL_VERSION="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$KERNEL_VERSION" ] || [ ! -f "/boot/vmlinuz-$KERNEL_VERSION" ]; then
+    echo "[!] No usable kernel found in the builder image"
+    echo "    (need matching /boot/vmlinuz-<version> and /lib/modules/<version>)"
+    exit 1
+fi
 KERNEL_IMAGE="/boot/vmlinuz-$KERNEL_VERSION"
 CUSTOM_INITRAMFS="/tmp/minimal-ram-system.img"
-BUNDLE_OUTPUT="/tmp/zfs-ram-system.tar.gz"
 SSH_PORT="22"
 
 # SSH public key injection moved to deployment time
@@ -33,9 +58,6 @@ NC='\033[0m' # No Color
 print_status() { echo -e "${GREEN}[+]${NC} $1"; }
 print_warning() { echo -e "${YELLOW}[!]${NC} $1"; }
 print_error() { echo -e "${RED}[!]${NC} $1"; }
-
-print_status "Using SSH key: $SSH_KEY_FILE"
-
 
 # Locate SSH host keys
 DROPBEAR_KEY_DIR="/etc/dropbear"
@@ -72,9 +94,9 @@ check_dependencies() {
     done
     
     if [ ${#missing[@]} -gt 0 ]; then
-        print_status "Installing missing dependencies: ${missing[*]}"
-        apt update
-        apt install -y "${missing[@]}"
+        print_error "Missing packages in builder image: ${missing[*]}"
+        print_error "Add them to the Dockerfile and rebuild the image."
+        exit 1
     fi
 }
 
@@ -330,21 +352,9 @@ create_minimal_initramfs() {
             echo "  - $bin"
         done
         echo ""
-        echo "Suggested packages to install:"
-        echo "  apt install zfsutils-linux debootstrap gdisk"
-        echo ""
-        read -p "Would you like to install missing packages now? (y/N): " -n 1 -r
-        echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            print_status "Installing suggested packages..."
-            apt update
-            apt install -y zfsutils-linux debootstrap gdisk
-            print_status "Packages installed. Please re-run this script."
-            exit 0
-        else
-            print_error "Cannot continue without critical binaries."
-            exit 1
-        fi
+        print_error "Cannot continue without critical binaries."
+        print_error "Add the providing packages to the Dockerfile and rebuild the image."
+        exit 1
     fi
     
     # Create SSH directory structure (keys will be injected at runtime by installer)
@@ -524,27 +534,75 @@ create_minimal_initramfs() {
         fi
     fi
     
-    # Copy other essential modules from known paths
+    # Copy other essential modules from known paths.
+    # Paths are preserved relative to /lib/modules/<ver> so that dependency
+    # resolution against the host's modules.dep works below.
     local essential_modules=(
         "kernel/drivers/block"
         "kernel/drivers/nvme"
         "kernel/drivers/scsi"
+        "kernel/drivers/net/ethernet"   # NIC drivers (e1000e, igb, ixgbe, r8169, tg3, ...)
+        "kernel/drivers/net/phy"        # PHY drivers required by several NICs
+        "kernel/drivers/net/hyperv"     # hv_netvsc (Hyper-V synthetic NIC)
+        "kernel/drivers/hv"             # hv_vmbus, hv_utils (Hyper-V core)
     )
-    
+
     local module_count=$zfs_module_count
     for module_path in "${essential_modules[@]}"; do
         local src_dir="/lib/modules/$KERNEL_VERSION/$module_path"
         if [ -d "$src_dir" ]; then
-            mkdir -p "$modules_dir/$module_path"
-            # Copy all .ko and .ko.* files recursively (includes compressed modules)
-            local copied=$(find "$src_dir" -type f \( -name "*.ko" -o -name "*.ko.*" \) -exec cp {} "$modules_dir/$module_path/" 2>/dev/null \; -print | wc -l)
+            local copied=0
+            while IFS= read -r -d '' module_file; do
+                local rel_path="${module_file#/lib/modules/$KERNEL_VERSION/}"
+                mkdir -p "$modules_dir/$(dirname "$rel_path")"
+                cp "$module_file" "$modules_dir/$rel_path" 2>/dev/null && copied=$((copied + 1))
+            done < <(find "$src_dir" -type f \( -name "*.ko" -o -name "*.ko.*" \) -print0 2>/dev/null)
             if [ $copied -gt 0 ]; then
                 print_status "Copied $copied module(s) from $module_path"
                 module_count=$((module_count + copied))
             fi
         fi
     done
-    
+
+    # Hyper-V guest modules living outside the directories above
+    # (keyboard, framebuffer/DRM console, PCI passthrough)
+    local hv_count=0
+    while IFS= read -r -d '' module_file; do
+        local rel_path="${module_file#/lib/modules/$KERNEL_VERSION/}"
+        mkdir -p "$modules_dir/$(dirname "$rel_path")"
+        cp "$module_file" "$modules_dir/$rel_path" 2>/dev/null && hv_count=$((hv_count + 1))
+    done < <(find "/lib/modules/$KERNEL_VERSION" -type f \( -name "hyperv*.ko*" -o -name "hyperv-keyboard.ko*" -o -name "pci-hyperv*.ko*" \) -print0 2>/dev/null)
+    if [ $hv_count -gt 0 ]; then
+        print_status "Copied $hv_count Hyper-V guest module(s)"
+        module_count=$((module_count + hv_count))
+    fi
+
+    # Resolve module dependency closure via the host's modules.dep
+    # (e.g. igb needs dca + i2c-algo-bit, ixgbe needs xfrm_algo + mdio)
+    local host_dep="/lib/modules/$KERNEL_VERSION/modules.dep"
+    if [ -f "$host_dep" ]; then
+        print_status "Resolving module dependency closure..."
+        local dep_count=0 dep_added=1
+        while [ "$dep_added" -eq 1 ]; do
+            dep_added=0
+            while IFS= read -r rel_path; do
+                local deps=$(awk -v m="$rel_path" -F': ' '$1 == m {print $2}' "$host_dep")
+                for dep in $deps; do
+                    if [ ! -f "$modules_dir/$dep" ] && [ -f "/lib/modules/$KERNEL_VERSION/$dep" ]; then
+                        mkdir -p "$modules_dir/$(dirname "$dep")"
+                        cp "/lib/modules/$KERNEL_VERSION/$dep" "$modules_dir/$dep" 2>/dev/null || continue
+                        dep_added=1
+                        dep_count=$((dep_count + 1))
+                    fi
+                done
+            done < <(cd "$modules_dir" && find . -type f -name "*.ko*" | sed 's|^\./||')
+        done
+        if [ $dep_count -gt 0 ]; then
+            print_status "Copied $dep_count dependency module(s)"
+            module_count=$((module_count + dep_count))
+        fi
+    fi
+
     print_status "Total kernel modules copied: $module_count"
     
     # Decompress modules to ensure compatibility with BusyBox modprobe
@@ -559,12 +617,8 @@ create_minimal_initramfs() {
         print_status "ZFS modules verified: $zfs_modules_found core module(s) found"
     else
         print_error "CRITICAL: No ZFS modules found! ZFS will not work."
-        print_error "Please ensure ZFS is properly installed: apt install zfsutils-linux"
-        read -p "Continue anyway? (y/N): " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            exit 1
-        fi
+        print_error "Ensure the builder image installs linux-modules-extra for the kernel."
+        exit 1
     fi
     
     # Generate modules.dep if depmod is available
@@ -572,462 +626,58 @@ create_minimal_initramfs() {
         print_status "Generating module dependencies..."
         depmod -b "." "$KERNEL_VERSION" 2>/dev/null || true
     fi
-    
-    # Create init script with DHCP/dynamic networking
-    print_status "Creating init script..."
-    
-    cat > init << EOF
-#!/bin/busybox sh
 
-# Mount essential filesystems
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-
-# Setup tmpfs with size limits for RAM disk areas
-mount -t tmpfs -o size=1G tmpfs /tmp
-mount -t tmpfs -o size=64M tmpfs /run
-mkdir -p /dev/pts
-mount -t devpts devpts /dev/pts
-
-# Additional tmpfs mounts for package management
-mkdir -p /var/tmp /var/cache/apt/archives
-mount -t tmpfs -o size=128M tmpfs /var/tmp
-mount -t tmpfs -o size=512M tmpfs /var/cache/apt
-
-# Set up environment
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export HOME=/root
-export LD_LIBRARY_PATH=/lib:/usr/lib:/lib64:/usr/lib64
-
-# SSL certificate paths for wget/curl (BusyBox wget needs these explicitly)
-export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-export SSL_CERT_DIR=/etc/ssl/certs
-
-# Set locale environment (C.utf8 is always available if copied)
-export LANG=C.utf8
-export LC_ALL=C.utf8
-
-# Set terminal type for curses-based programs (htop, nano, whiptail, etc.)
-# Use xterm-256color instead of linux for better UTF-8 line drawing
-export TERM=xterm-256color
-
-# Fix ncurses/whiptail line drawing in console (use UTF-8 box drawing instead of ACS)
-export NCURSES_NO_UTF8_ACS=1
-
-# Configure keyboard layout (German default)
-setup_keyboard() {
-    echo "Configuring keyboard layout..."
-    
-    # Load keyboard map if loadkeys is available
-    if command -v loadkeys >/dev/null 2>&1; then
-        # Try to load the cached keymap from console-setup (Ubuntu/Debian style)
-        if [ -f /etc/console-setup/cached_UTF-8_del.kmap.gz ]; then
-            zcat /etc/console-setup/cached_UTF-8_del.kmap.gz | loadkeys - 2>/dev/null && \
-                echo "Loaded keyboard layout from console-setup" || \
-                echo "Failed to load cached keymap"
-        # Fallback to traditional German keymap
-        elif loadkeys de-latin1 2>/dev/null; then
-            echo "Loaded German keyboard layout"
-        else
-            echo "German keymap not available, using default"
-        fi
-    else
-        echo "loadkeys not available, keyboard will use default layout"
-    fi
-    
-    # Create keyboard switching aliases
-    echo "Creating keyboard layout shortcuts..."
-    cat >> /root/.profile << 'KBDEOF'
-# Keyboard layout switching aliases
-# NOTE: These are only needed for physical console or KVM access.
-#       SSH sessions use your local machine's keyboard layout automatically.
-alias kbd-de='loadkeys de-latin1 2>/dev/null && echo "Switched to German keyboard"'
-alias kbd-fr='loadkeys fr-latin1 2>/dev/null && echo "Switched to French keyboard"'
-alias kbd-ru='loadkeys ru 2>/dev/null && echo "Switched to Russian keyboard"'
-alias kbd-us='loadkeys us 2>/dev/null && echo "Switched to US keyboard"'
-
-# Source .bashrc for login shells
-if [ -n "$BASH_VERSION" ]; then
-    if [ -f "$HOME/.bashrc" ]; then
-        . "$HOME/.bashrc"
-    fi
-fi
-KBDEOF
-}
-
-setup_keyboard
-
-echo "=== Minimal RAM System ==="
-echo "Kernel: \$(uname -r)"
-busybox | head -1
-
-# Load essential modules
-load_modules() {
-    echo "Loading kernel modules..."
-    modprobe zfs 2>/dev/null && echo "Loaded ZFS" || echo "ZFS module not available"
-    
-    # Load block device modules
-    modprobe nvme 2>/dev/null
-    modprobe scsi_mod 2>/dev/null
-    modprobe sd_mod 2>/dev/null
-    modprobe virtio_blk 2>/dev/null
-    
-    # Load network modules
-    modprobe virtio_net 2>/dev/null
-    modprobe e1000 2>/dev/null
-    modprobe e1000e 2>/dev/null
-    modprobe igb 2>/dev/null
-    modprobe ixgbe 2>/dev/null
-    modprobe r8169 2>/dev/null
-    modprobe tg3 2>/dev/null
-}
-
-# Parse kernel command line for IP parameters (ip=<client-ip>::<gateway>:<netmask>:<hostname>:<device>:off)
-parse_cmdline_ip() {
-    local cmdline="\$(cat /proc/cmdline)"
-    
-    # Look for ip= parameter in kernel cmdline
-    for param in \$cmdline; do
-        case "\$param" in
-            ip=*)
-                echo "\${param#ip=}"
-                return 0
-                ;;
-        esac
-    done
-    return 1
-}
-
-# Parse kernel command line for network MAC (netmac=<mac>)
-parse_cmdline_mac() {
-    local cmdline="\$(cat /proc/cmdline)"
-    
-    for param in \$cmdline; do
-        case "\$param" in
-            netmac=*)
-                echo "\${param#netmac=}"
-                return 0
-                ;;
-        esac
-    done
-    return 1
-}
-
-# Find interface by MAC address (handles name differences between systemd/legacy)
-find_iface_by_mac() {
-    local target_mac="\$1"
-    [ -z "\$target_mac" ] && return 1
-    
-    for iface_path in /sys/class/net/*; do
-        [ -d "\$iface_path" ] || continue
-        local iface=\$(basename "\$iface_path")
-        [ "\$iface" = "lo" ] && continue
-        
-        local mac=\$(cat "\$iface_path/address" 2>/dev/null)
-        if [ "\$mac" = "\$target_mac" ]; then
-            echo "\$iface"
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Convert CIDR to netmask
-cidr_to_netmask() {
-    local cidr=\$1
-    case "\$cidr" in
-        32) echo "255.255.255.255" ;;
-        31) echo "255.255.255.254" ;;
-        30) echo "255.255.255.252" ;;
-        29) echo "255.255.255.248" ;;
-        28) echo "255.255.255.240" ;;
-        27) echo "255.255.255.224" ;;
-        26) echo "255.255.255.192" ;;
-        25) echo "255.255.255.128" ;;
-        24) echo "255.255.255.0" ;;
-        23) echo "255.255.254.0" ;;
-        22) echo "255.255.252.0" ;;
-        21) echo "255.255.248.0" ;;
-        20) echo "255.255.240.0" ;;
-        16) echo "255.255.0.0" ;;
-        8) echo "255.0.0.0" ;;
-        *) echo "255.255.255.0" ;;
-    esac
-}
-
-# Network setup using DHCP or inherited IP from kernel cmdline
-setup_network() {
-    echo "Setting up network..."
-    
-    # Coldplug: trigger device discovery for all devices (needed without udev)
-    # This ensures network interfaces appear even with builtin drivers
-    echo "Triggering device discovery..."
-    for uevent in /sys/class/net/*/uevent /sys/bus/*/devices/*/uevent; do
-        [ -f "\$uevent" ] && echo add > "\$uevent" 2>/dev/null || true
-    done
-    # Small delay for devices to settle
-    sleep 1
-    
-    # Bring up loopback
-    ifconfig lo 127.0.0.1 netmask 255.0.0.0 up
-    
-    # Use network config file if available (multi-interface support)
-    if [ -x /etc/network_config.sh ]; then
-        echo "Configuring network from captured config..."
-        . /etc/network_config.sh
-        
-        # Configure DNS
-        echo "Configuring DNS servers..."
-        # Use DNS from initramfs if available, else use public resolvers
-        if [ -f /etc/resolv.conf ] && grep -q nameserver /etc/resolv.conf; then
-            echo "Using injected DNS configuration"
-        else
-            cat > /etc/resolv.conf << 'DNS_CONF'
-# DNS configuration for RAM OS
-nameserver 8.8.8.8
-nameserver 1.1.1.1
-nameserver 8.8.4.4
-DNS_CONF
-            echo "DNS configured with public resolvers"
-        fi
-    else
-        # Fallback: DHCP on first interface
-        echo "No network config found, falling back to DHCP..."
-        
-        local iface=""
-        for potential_iface in /sys/class/net/eth* /sys/class/net/en*; do
-            if [ -d "\$potential_iface" ]; then
-                iface=\$(basename "\$potential_iface")
-                echo "Found interface: \$iface"
+    # Copy NIC firmware needed by bundled drivers. Intel NICs need none;
+    # Realtek (r8169) and Broadcom (tg3, bnx2, bnx2x) load blobs from
+    # /lib/firmware. The kernel loads .zst-compressed firmware directly.
+    print_status "Copying NIC firmware..."
+    local fw_families=0
+    for fw_family in rtl_nic tigon bnx2 bnx2x; do
+        for fw_src in "/lib/firmware/$fw_family" "/usr/lib/firmware/$fw_family"; do
+            if [ -d "$fw_src" ]; then
+                mkdir -p "lib/firmware/$fw_family"
+                cp -r "$fw_src"/. "lib/firmware/$fw_family/" 2>/dev/null && fw_families=$((fw_families + 1))
                 break
             fi
         done
-        
-        if [ -z "\$iface" ]; then
-            echo "No Ethernet interface found"
-            return 1
-        fi
-        
-        ifconfig "\$iface" up
-        
-        # Create simple udhcpc script for BusyBox
-        mkdir -p /usr/share/udhcpc
-        cat > /usr/share/udhcpc/default.script << 'DHCP_SCRIPT'
-#!/bin/sh
-case "\$1" in
-    deconfig)
-        ifconfig "\$interface" 0.0.0.0
-        ;;
-    bound|renew)
-        ifconfig "\$interface" "\$ip" netmask "\${subnet:-255.255.255.0}" up
-        if [ -n "\$router" ]; then
-            while route del default gw 0.0.0.0 dev "\$interface" 2>/dev/null; do :; done
-            for gw in \$router; do
-                route add default gw "\$gw" dev "\$interface"
-            done
-        fi
-        if [ -n "\$dns" ]; then
-            echo -n > /etc/resolv.conf
-            for ns in \$dns; do
-                echo "nameserver \$ns" >> /etc/resolv.conf
-            done
-        fi
-        ;;
-esac
-DHCP_SCRIPT
-        chmod +x /usr/share/udhcpc/default.script
-        
-        if udhcpc -i "\$iface" -t 10 -T 3 -n -q -s /usr/share/udhcpc/default.script; then
-            echo "DHCP successful"
-        else
-            echo "DHCP failed, no IP configured"
-            return 1
-        fi
-    fi
-    
-    # Show configuration summary
-    echo ""
-    echo "Network configuration complete:"
-    for iface in /sys/class/net/*; do
-        name=\$(basename "\$iface")
-        [ "\$name" = "lo" ] && continue
-        ip=\$(ifconfig "\$name" 2>/dev/null | grep 'inet ' | awk '{print \$2}' | cut -d: -f2)
-        [ -n "\$ip" ] && echo "  \$name: \$ip"
     done
-    echo ""
-    
-    return 0
-}
-
-# ZFS import
-import_zfs() {
-    echo "Checking for ZFS pools..."
-    if command -v zpool >/dev/null 2>&1; then
-        zpool import -a -N 2>/dev/null && echo "Imported ZFS pools" || echo "No ZFS pools found"
+    if [ $fw_families -gt 0 ]; then
+        print_status "NIC firmware copied ($fw_families families)"
     else
-        echo "ZFS tools not available"
-    fi
-}
-
-# Start SSH
-start_ssh() {
-    echo "Starting SSH server..."
-    mkdir -p /var/run/dropbear
-    mkdir -p /root/.ssh
-    
-    # Check for host keys
-    if [ ! -f /etc/dropbear/dropbear_rsa_host_key ] && [ ! -f /etc/dropbear/dropbear_ecdsa_host_key ]; then
-        echo "WARNING: No SSH host keys found, generating new ones..."
-        if command -v dropbearkey >/dev/null 2>&1; then
-            dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key -s 2048 2>/dev/null || echo "Failed to generate RSA key"
-        fi
+        print_warning "No NIC firmware found on build host - Realtek/Broadcom NICs may not work"
     fi
     
-    # Start dropbear with:
-    # -R = generate host keys if missing
-    # -E = log to stderr
-    # -s = disable password logins (key-only authentication)
-    # -p 22 = listen on port 22
-    dropbear -R -E -s -p 22
-    echo "SSH running on port 22 (key-only authentication, passwords disabled)"
-}
+    # Create init script with DHCP/dynamic networking
+    print_status "Creating init script..."
 
-# Main boot sequence
-echo "Starting main boot sequence..."
-
-# Load kernel modules
-load_modules
-
-# Setup network
-if setup_network; then
-    # Import ZFS pools  
-    import_zfs
-    
-    # Start SSH
-    start_ssh
-    
-    # Get current IP for display
-    current_ip=\$(cat /tmp/obtained_ip 2>/dev/null || ifconfig | grep 'inet ' | grep -v '127.0.0.1' | awk '{print \$2}' | head -1 | sed 's/addr://')
-    
-    echo ""
-    echo "=== ZFS Installation System Ready ==="
-    echo "IP Address: \$current_ip"
-    echo "SSH: ssh root@\$current_ip"
-    echo ""
-    echo "SECURITY NOTE:"
-    echo "  Password authentication is DISABLED. You must use the SSH key"
-    echo "  that was packaged into this initramfs during build."
-    echo "  (Same key you used to build create-ram-os.sh)"
-    echo ""
-    echo "Available tools:"
-    echo "  - Disk: sgdisk, parted, mkfs.fat, mkfs.ext4"
-    echo "  - ZFS: zpool, zfs, zdb, zgenhostid"
-    echo "  - Package: apt, dpkg, debootstrap"
-    echo "  - Download: curl, wget, rsync"
-    echo "  - System: udevadm, systemctl, resolvectl"
-    echo "  - UI: whiptail"
-    echo ""
-    echo "Installation script: /root/install_os.sh"
-    echo "Run: /root/install_os.sh"
-    echo ""
-else
-    echo "Network setup failed"
-fi
-
-# CRITICAL: Keep init process alive forever
-echo ""
-echo "System is running. Use 'poweroff' or 'reboot' command to shutdown."
-echo "Init process will stay running to prevent kernel panic."
-
-# Safe shutdown function
-do_shutdown() {
-    echo ""
-    echo "=== Shutting down ==="
-    echo "Syncing filesystems..."
-    sync
-    
-    # Unmount all filesystems except essential ones
-    echo "Unmounting filesystems..."
-    # Get list of mounted filesystems, reverse order, skip essential ones
-    for mp in \$(awk '{print \$2}' /proc/mounts | grep -v -E '^/(proc|sys|dev|run|tmp)$' | sort -r); do
-        umount "\$mp" 2>/dev/null && echo "  Unmounted \$mp" || true
-    done
-    
-    sync
-    echo "Shutdown complete."
-}
-
-# Handle shutdown signals
-trap 'do_shutdown; reboot -f' SIGTERM SIGINT
-trap 'do_shutdown; poweroff -f' SIGUSR1
-
-# Start a shell but keep init running
-setsid cttyhack sh &
-
-# Wait forever to prevent init from exiting
-while true; do
-    sleep 3600
-done
-EOF
-
+    # The init and supervision scripts live in initramfs/ (real files so they
+    # can be shellcheck-ed and reviewed as code)
+    cp "$SCRIPT_DIR/initramfs/init" init
     chmod +x init
-    
-    # Create safe reboot/poweroff scripts that signal init for proper shutdown
-    # These override BusyBox versions which don't work with our minimal init
+    cp "$SCRIPT_DIR/initramfs/inittab" etc/inittab
+    cp "$SCRIPT_DIR/initramfs/dropbear-run" sbin/dropbear-run
+    cp "$SCRIPT_DIR/initramfs/ramos-shutdown" sbin/ramos-shutdown
+    chmod +x sbin/dropbear-run sbin/ramos-shutdown
+
+    # Create safe reboot/poweroff wrappers that run the shared shutdown
+    # cleanup before forcing the action (override the BusyBox applets)
     print_status "Creating safe reboot/poweroff scripts..."
-    
+
     cat > sbin/reboot << 'REBOOT_SCRIPT'
 #!/bin/sh
-# Safe reboot for RAM OS - exports ZFS, syncs and unmounts before rebooting
+# Safe reboot for RAM OS - exports ZFS, syncs and unmounts, then reboots
 echo "Initiating safe reboot..."
-sync
-
-# Export all ZFS pools first (cleanest way to unmount ZFS)
-if command -v zpool >/dev/null 2>&1; then
-    pools=$(zpool list -H -o name 2>/dev/null)
-    if [ -n "$pools" ]; then
-        echo "Exporting ZFS pools..."
-        for pool in $pools; do
-            zpool export "$pool" 2>/dev/null && echo "  Exported pool: $pool" || true
-        done
-    fi
-fi
-
-# Unmount all non-essential filesystems
-echo "Unmounting filesystems..."
-for mp in $(awk '{print $2}' /proc/mounts | grep -v -E '^/(proc|sys|dev|run|tmp|)$' | sort -r); do
-    umount "$mp" 2>/dev/null && echo "  Unmounted $mp" || true
-done
-sync
+/sbin/ramos-shutdown
 echo "Rebooting..."
 busybox reboot -f
 REBOOT_SCRIPT
     chmod +x sbin/reboot
-    
+
     cat > sbin/poweroff << 'POWEROFF_SCRIPT'
 #!/bin/sh
-# Safe poweroff for RAM OS - exports ZFS, syncs and unmounts before powering off
+# Safe poweroff for RAM OS - exports ZFS, syncs and unmounts, then powers off
 echo "Initiating safe poweroff..."
-sync
-
-# Export all ZFS pools first (cleanest way to unmount ZFS)
-if command -v zpool >/dev/null 2>&1; then
-    pools=$(zpool list -H -o name 2>/dev/null)
-    if [ -n "$pools" ]; then
-        echo "Exporting ZFS pools..."
-        for pool in $pools; do
-            zpool export "$pool" 2>/dev/null && echo "  Exported pool: $pool" || true
-        done
-    fi
-fi
-
-# Unmount all non-essential filesystems
-echo "Unmounting filesystems..."
-for mp in $(awk '{print $2}' /proc/mounts | grep -v -E '^/(proc|sys|dev|run|tmp|)$' | sort -r); do
-    umount "$mp" 2>/dev/null && echo "  Unmounted $mp" || true
-done
-sync
+/sbin/ramos-shutdown
 echo "Powering off..."
 busybox poweroff -f
 POWEROFF_SCRIPT
@@ -1132,8 +782,42 @@ BASHRC
     # Note: SSH authorized_keys will be injected during deployment, not at build time
 
     # Create initramfs with zstd compression (fast and good ratio)
+    # Build-time smoke tests: run key binaries inside the assembled tree via
+    # chroot. The ldd-based library harvesting cannot see dlopen'd libraries,
+    # so this catches a broken initramfs at build time instead of at boot on
+    # a remote machine.
+    print_status "Running chroot smoke tests on assembled initramfs..."
+    local smoke_failed=0
+    chroot . /bin/busybox true 2>/dev/null || { print_error "smoke test failed: busybox"; smoke_failed=1; }
+    chroot . /bin/bash -c true 2>/dev/null || { print_error "smoke test failed: bash"; smoke_failed=1; }
+    chroot . /usr/bin/dropbear -V 2>&1 | grep -qi dropbear || { print_error "smoke test failed: dropbear"; smoke_failed=1; }
+    # zpool without /dev/zfs prints "ZFS modules cannot be auto-loaded" - that
+    # still proves the binary and all its shared libraries load correctly
+    chroot . /sbin/zpool version 2>&1 | grep -qE 'zfs-|ZFS modules' || { print_error "smoke test failed: zpool"; smoke_failed=1; }
+    chroot . /sbin/curl --version >/dev/null 2>&1 || { print_error "smoke test failed: curl"; smoke_failed=1; }
+    if [ $smoke_failed -ne 0 ]; then
+        print_error "Chroot smoke tests failed - this initramfs would be broken at boot"
+        exit 1
+    fi
+    print_status "Chroot smoke tests passed"
+
+    # Identity manifest so a booted RAM OS can report exactly what it is
+    print_status "Writing ram-os-release manifest..."
+    local build_date=$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%dT%H:%M:%SZ)
+    cat > etc/ram-os-release << MANIFEST
+RAM_OS_BUILD_DATE="$build_date"
+RAM_OS_KERNEL="$KERNEL_VERSION"
+RAM_OS_GIT_REV="${GIT_REV:-unknown}"
+MANIFEST
+    dpkg-query -W -f '${Package} ${Version}\n' | sort > etc/ram-os-packages.txt
+
+    # Reproducible image: clamp mtimes and use stable ordering so identical
+    # inputs produce a byte-identical initramfs
     print_status "Creating initramfs image with zstd compression..."
-    find . | cpio -H newc -o 2>/dev/null | zstd -19 > "$CUSTOM_INITRAMFS"
+    if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+        find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} + 2>/dev/null || true
+    fi
+    find . | LC_ALL=C sort | cpio --reproducible -H newc -o 2>/dev/null | zstd -19 > "$CUSTOM_INITRAMFS"
     
     local size=$(du -h "$CUSTOM_INITRAMFS" | cut -f1)
     print_status "Minimal initramfs created: $CUSTOM_INITRAMFS ($size)"
@@ -1155,7 +839,7 @@ test_initramfs() {
         [ -f init ] && [ -x init ] && echo "OK init script" || echo "X init script"
         [ -f bin/busybox ] && [ -x bin/busybox ] && echo "OK busybox" || echo "X busybox"
         [ -f usr/bin/dropbear ] && [ -x usr/bin/dropbear ] && echo "OK dropbear" || echo "X dropbear"
-        [ -f etc/dropbear/dropbear_rsa_host_key ] && echo "OK SSH host key" || echo "X SSH host key"
+        echo "-- SSH host keys are injected at deploy time"
         
         # Test busybox functionality
         if [ -x bin/busybox ]; then
@@ -1173,28 +857,6 @@ test_initramfs() {
     fi
 }
 
-# Load with kexec
-load_kexec() {
-    if ! test_initramfs; then
-        print_error "Initramfs test failed"
-        return 1
-    fi
-    
-    print_status "Loading kernel with kexec..."
-    
-    kexec -l "$KERNEL_IMAGE" \
-        --initrd="$CUSTOM_INITRAMFS" \
-        --append="console=ttyS0,115200n8 console=tty0 rdinit=/init rw quiet"
-    
-    if [ $? -eq 0 ]; then
-        print_status "Kernel loaded successfully"
-        return 0
-    else
-        print_error "Failed to load kernel"
-        return 1
-    fi
-}
-
 # Main execution
 main() {
     check_dependencies
@@ -1206,668 +868,54 @@ main() {
     print_status "Initramfs: $CUSTOM_INITRAMFS"
     
     local INSTALLER_OUTPUT="/tmp/zfs-ram-boot.sh"
-    
-    # Create the installer script header with pre-flight checks
-    cat > "$INSTALLER_OUTPUT" << 'INSTALLER_HEADER'
-#!/bin/bash
-# ZFS RAM Boot - Self-Extracting Installer
-# Boots system into RAM for ZFS installation
+    local PAYLOAD="/tmp/zfs-ram-payload.tar"
 
-set -e
+    # Build the payload archive first so its checksum can be embedded into
+    # the installer header (no compression - initramfs is already zstd)
+    tar -cf "$PAYLOAD" \
+        ${SOURCE_DATE_EPOCH:+--mtime="@$SOURCE_DATE_EPOCH"} \
+        --owner=0 --group=0 --numeric-owner \
+        -C /boot "$(basename $KERNEL_IMAGE)" \
+        -C /tmp "$(basename $CUSTOM_INITRAMFS)"
+    local payload_sha=$(sha256sum "$PAYLOAD" | awk '{print $1}')
+    print_status "Payload sha256: $payload_sha"
 
-echo "=== ZFS RAM Boot Installer ==="
-echo ""
+    # Deploy-time installer logic lives in deploy/bootstrap-header.sh
+    # (a real file so it can be shellcheck-ed and reviewed as code);
+    # inject the payload checksum into its placeholder
+    sed "s/^PAYLOAD_SHA256=.*/PAYLOAD_SHA256=\"$payload_sha\"/" \
+        "$SCRIPT_DIR/deploy/bootstrap-header.sh" > "$INSTALLER_OUTPUT"
+    cat "$PAYLOAD" >> "$INSTALLER_OUTPUT"
+    rm -f "$PAYLOAD"
 
-# Check root
-if [ "$EUID" -ne 0 ]; then
-    echo "[!] ERROR: Must run as root"
-    echo "    Usage: sudo $0"
-    exit 1
-fi
-
-# Check kexec availability - will extract from bundle if not on system
-KEXEC_CMD=""
-if command -v kexec &>/dev/null; then
-    KEXEC_CMD="kexec"
-    echo "[OK] kexec available (system)"
-else
-    echo "[!] kexec not found on system, will extract from bundle"
-fi
-
-
-# Check Secure Boot status
-if command -v mokutil &>/dev/null; then
-    SB_STATE=$(mokutil --sb-state 2>/dev/null || echo "unknown")
-    if echo "$SB_STATE" | grep -q "enabled"; then
-        echo "[!] WARNING: Secure Boot is ENABLED"
-        echo "    kexec may fail. Consider disabling Secure Boot in BIOS."
-        read -p "    Continue anyway? (y/N): " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            exit 1
-        fi
-    else
-        echo "[OK] Secure Boot: disabled or not applicable"
-    fi
-else
-    echo "[?] Cannot check Secure Boot status (mokutil not installed)"
-fi
-
-# Check lockdown mode
-if [ -f /sys/kernel/security/lockdown ]; then
-    LOCKDOWN=$(cat /sys/kernel/security/lockdown 2>/dev/null)
-    # Check if lockdown is active (mode in brackets is NOT [none])
-    if echo "$LOCKDOWN" | grep -q '\[integrity\]\|\[confidentiality\]'; then
-        echo "[!] WARNING: Kernel lockdown is ACTIVE: $LOCKDOWN"
-        echo "    kexec may be restricted. Trying anyway..."
-    else
-        echo "[OK] Kernel lockdown: none"
-    fi
-else
-    echo "[OK] Kernel lockdown: not present"
-fi
-
-# Check available memory
-MEM_AVAILABLE=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-if [ "$MEM_AVAILABLE" -lt 500 ]; then
-    echo "[!] WARNING: Low memory available: ${MEM_AVAILABLE}MB"
-    echo "    Recommend at least 500MB free"
-fi
-echo "[OK] Available memory: ${MEM_AVAILABLE}MB"
-
-echo ""
-echo "Pre-flight checks passed. Extracting..."
-
-# Extract archive from this script
-ARCHIVE_START=$(awk '/^__ARCHIVE_START__$/{print NR + 1; exit 0;}' "$0")
-TEMP_DIR=$(mktemp -d)
-tail -n +$ARCHIVE_START "$0" | tar -xf - -C "$TEMP_DIR"
-
-cd "$TEMP_DIR"
-
-# Find kernel and initramfs
-KERNEL=$(ls vmlinuz-* 2>/dev/null | head -1)
-INITRAMFS=$(ls minimal-ram-system.img 2>/dev/null | head -1)
-
-if [ -z "$KERNEL" ] || [ -z "$INITRAMFS" ]; then
-    echo "[!] ERROR: Could not find kernel or initramfs in archive"
-    rm -rf "$TEMP_DIR"
-    exit 1
-fi
-
-echo "[OK] Kernel: $KERNEL"
-echo "[OK] Initramfs: $INITRAMFS"
-
-# Inject SSH host keys from this server into initramfs
-echo ""
-echo "Injecting SSH host keys from this server..."
-
-# Unpack initramfs once - use for extracting tools and repacking with keys
-echo "[+] Unpacking initramfs for SSH key injection..."
-INITRAMFS_DIR=$(mktemp -d)
-(cd "$INITRAMFS_DIR" && zstdcat "$TEMP_DIR/$INITRAMFS" | cpio -idm 2>/dev/null)
-
-# If system kexec not available, extract from unpacked initramfs
-if [ -z "$KEXEC_CMD" ]; then
-    if [ -f "$INITRAMFS_DIR/sbin/kexec" ]; then
-        # Copy to /tmp (outside TEMP_DIR) so TEMP_DIR can be safely deleted
-        cp "$INITRAMFS_DIR/sbin/kexec" /tmp/kexec_embedded
-        chmod +x /tmp/kexec_embedded
-        KEXEC_CMD="/tmp/kexec_embedded"
-        echo "[OK] kexec extracted from bundle"
-    else
-        echo "[!] ERROR: kexec not available and not found in bundle"
-        echo "    Install kexec-tools on build machine to embed kexec in bundle"
-        rm -rf "$INITRAMFS_DIR" "$TEMP_DIR"
-        exit 1
-    fi
-fi
-
-# Set up dropbearconvert - use system or extracted from initramfs
-DROPBEARCONVERT_CMD=""
-if command -v dropbearconvert &>/dev/null; then
-    DROPBEARCONVERT_CMD="dropbearconvert"
-elif [ -f "$INITRAMFS_DIR/usr/bin/dropbearconvert" ]; then
-    export LD_LIBRARY_PATH="$INITRAMFS_DIR/lib/x86_64-linux-gnu:$INITRAMFS_DIR/usr/lib/x86_64-linux-gnu:$INITRAMFS_DIR/lib:$INITRAMFS_DIR/lib64:$INITRAMFS_DIR/usr/lib:$INITRAMFS_DIR/usr/lib64:$LD_LIBRARY_PATH"
-    DROPBEARCONVERT_CMD="$INITRAMFS_DIR/usr/bin/dropbearconvert"
-    chmod +x "$DROPBEARCONVERT_CMD"
-    echo "[OK] Using dropbearconvert from initramfs"
-else
-    echo "[!] WARNING: dropbearconvert not found"
-fi
-
-KEYS_INJECTED=0
-
-# Convert OpenSSH keys to Dropbear format (directly into initramfs dir)
-if [ -n "$DROPBEARCONVERT_CMD" ] && [ -d /etc/ssh ]; then
-    mkdir -p "$INITRAMFS_DIR/etc/dropbear"
-    
-    # Ed25519 (preferred)
-    if [ -f /etc/ssh/ssh_host_ed25519_key ]; then
-        if "$DROPBEARCONVERT_CMD" openssh dropbear /etc/ssh/ssh_host_ed25519_key \
-            "$INITRAMFS_DIR/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null; then
-            echo "[OK] Converted Ed25519 host key"
-            KEYS_INJECTED=$((KEYS_INJECTED + 1))
-        fi
-    fi
-    
-    # ECDSA
-    if [ -f /etc/ssh/ssh_host_ecdsa_key ]; then
-        if "$DROPBEARCONVERT_CMD" openssh dropbear /etc/ssh/ssh_host_ecdsa_key \
-            "$INITRAMFS_DIR/etc/dropbear/dropbear_ecdsa_host_key" 2>/dev/null; then
-            echo "[OK] Converted ECDSA host key"
-            KEYS_INJECTED=$((KEYS_INJECTED + 1))
-        fi
-    fi
-    
-    # RSA (fallback)
-    if [ -f /etc/ssh/ssh_host_rsa_key ]; then
-        if "$DROPBEARCONVERT_CMD" openssh dropbear /etc/ssh/ssh_host_rsa_key \
-            "$INITRAMFS_DIR/etc/dropbear/dropbear_rsa_host_key" 2>/dev/null; then
-            echo "[OK] Converted RSA host key"
-            KEYS_INJECTED=$((KEYS_INJECTED + 1))
-        fi
-    fi
-fi
-
-if [ $KEYS_INJECTED -eq 0 ]; then
-    echo "[!] WARNING: No SSH keys converted, generating new ones..."
-    # Try to use dropbearkey from initramfs or system
-    DROPBEARKEY_CMD=""
-    if command -v dropbearkey &>/dev/null; then
-        DROPBEARKEY_CMD="dropbearkey"
-    elif [ -f "$INITRAMFS_DIR/usr/bin/dropbearkey" ]; then
-        DROPBEARKEY_CMD="$INITRAMFS_DIR/usr/bin/dropbearkey"
-        chmod +x "$DROPBEARKEY_CMD"
-    fi
-    
-    if [ -n "$DROPBEARKEY_CMD" ]; then
-        mkdir -p "$INITRAMFS_DIR/etc/dropbear"
-        "$DROPBEARKEY_CMD" -t ed25519 -f "$INITRAMFS_DIR/etc/dropbear/dropbear_ed25519_host_key" 2>/dev/null && \
-            echo "[OK] Generated Ed25519 host key" || true
-    fi
-else
-    echo "[OK] Injected $KEYS_INJECTED SSH host key(s) from this server"
-fi
-
-# Repack initramfs with injected keys and DNS config
-echo "Repacking initramfs with SSH keys and DNS config..."
-
-# Get actual DNS servers from host (resolvectl knows the real ones even with systemd-resolved)
-echo "Configuring DNS for RAM OS..."
-if command -v resolvectl &>/dev/null; then
-    # Get DNS servers from resolvectl (works even when /etc/resolv.conf points to systemd stub)
-    DNS_SERVERS=$(resolvectl dns 2>/dev/null | awk '
-        /^Global:/ { for(i=2; i<=NF; i++) print $i }
-    ' | head -3)
-    
-    # If Global is empty, try first non-empty link
-    if [ -z "$DNS_SERVERS" ]; then
-        DNS_SERVERS=$(resolvectl dns 2>/dev/null | awk '
-            /^Link [0-9]+ / && NF > 3 { for(i=4; i<=NF; i++) print $i; exit }
-        ')
-    fi
-    
-    if [ -n "$DNS_SERVERS" ]; then
-        echo "$DNS_SERVERS" | while read -r dns; do
-            echo "nameserver $dns"
-        done > "$INITRAMFS_DIR/etc/resolv.conf"
-        echo "[OK] DNS servers from resolvectl: $(echo $DNS_SERVERS | tr '\n' ' ')"
-    else
-        # Fallback to public DNS
-        cat > "$INITRAMFS_DIR/etc/resolv.conf" << 'DNSEOF'
-nameserver 8.8.8.8
-nameserver 1.1.1.1
-nameserver 8.8.4.4
-DNSEOF
-        echo "[!] No DNS from resolvectl, using public DNS"
-    fi
-else
-    # No resolvectl available, use public DNS
-    cat > "$INITRAMFS_DIR/etc/resolv.conf" << 'DNSEOF'
-nameserver 8.8.8.8
-nameserver 1.1.1.1
-nameserver 8.8.4.4
-DNSEOF
-    echo "[!] resolvectl not available, using public DNS servers"
-fi
-
-# ===== SSH Public Key Selection =====
-echo ""
-echo "Configuring SSH access for RAM OS..."
-mkdir -p "$INITRAMFS_DIR/root/.ssh"
-chmod 700 "$INITRAMFS_DIR/root/.ssh"
-
-# Check if whiptail is available
-USE_WHIPTAIL=false
-if command -v whiptail >/dev/null 2>&1; then
-    USE_WHIPTAIL=true
-fi
-
-# Collect available SSH keys from common locations
-SSH_KEYS_FILE=$(mktemp)
-KEY_INDEX=0
-
-# Build list of unique authorized_keys files (avoid duplicates when ~ == /root)
-AUTH_FILES=""
-for auth_file in /root/.ssh/authorized_keys ~/.ssh/authorized_keys; do
-    # Resolve to absolute path and check if already seen
-    if [ -f "$auth_file" ]; then
-        abs_path=$(readlink -f "$auth_file" 2>/dev/null || echo "$auth_file")
-        if ! echo "$AUTH_FILES" | grep -qF "$abs_path"; then
-            AUTH_FILES="$AUTH_FILES $abs_path"
-        fi
-    fi
-done
-
-for auth_file in $AUTH_FILES; do
-    if [ -f "$auth_file" ]; then
-        while IFS= read -r line || [ -n "$line" ]; do
-            # Skip empty lines and comments
-            [ -z "$line" ] && continue
-            case "$line" in \#*) continue ;; esac
-            
-            # Extract key type (first field)
-            key_type=$(echo "$line" | awk '{print $1}') || true
-            # Count fields to determine if there's a comment
-            field_count=$(echo "$line" | awk '{print NF}') || true
-            
-            if [ "$field_count" -gt 2 ]; then
-                # Has a comment (3+ fields) - use the comment
-                key_comment=$(echo "$line" | cut -d' ' -f3-)
-            else
-                # No comment - generate fingerprint preview
-                set +e
-                key_fp=$(echo "$line" | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' | cut -c1-16)
-                set -e
-                if [ -n "$key_fp" ]; then
-                    key_comment="$key_type ($key_fp...)"
-                else
-                    key_comment="$key_type key"
-                fi
-            fi
-            
-            # Truncate comment if too long for whiptail
-            key_comment=$(echo "$key_comment" | cut -c1-50)
-            
-            KEY_INDEX=$((KEY_INDEX + 1))
-            echo "$KEY_INDEX|$key_comment|$line" >> "$SSH_KEYS_FILE"
-        done < "$auth_file"
-    fi
-done
-
-# Build whiptail menu options
-MENU_OPTIONS=""
-if [ -s "$SSH_KEYS_FILE" ]; then
-    while IFS='|' read -r idx comment fullkey; do
-        MENU_OPTIONS="$MENU_OPTIONS $idx \"$comment\" OFF"
-    done < "$SSH_KEYS_FILE"
-fi
-MENU_OPTIONS="$MENU_OPTIONS NEW \"Generate new SSH keypair\" OFF"
-
-if [ "$USE_WHIPTAIL" = "true" ]; then
-    # Set whiptail colors (green on black terminal theme)
-    export NEWT_COLORS='
-root=green,black
-window=green,black
-shadow=green,black
-border=green,black
-title=green,black
-textbox=green,black
-button=black,green
-listbox=green,black
-actlistbox=black,green
-actsellistbox=black,green
-checkbox=green,black
-actcheckbox=black,green
-entry=green,black
-label=green,black
-'
-    
-    # Show whiptail radiolist for key selection (single selection only)
-    # Use a temp script to properly handle the dynamic arguments and fd redirection
-    WHIPTAIL_SCRIPT=$(mktemp)
-    cat > "$WHIPTAIL_SCRIPT" << WHIPTAIL_EOF
-#!/bin/bash
-whiptail --title "SSH Key Selection" \
-    --radiolist "Select SSH public key to authorize for RAM OS access.\nPassword authentication is DISABLED.\n\nSelect one key or generate a new one:" \
-    20 78 10 \
-    $MENU_OPTIONS \
-    3>&1 1>&2 2>&3
-WHIPTAIL_EOF
-    chmod +x "$WHIPTAIL_SCRIPT"
-    
-    set +e
-    SELECTED=$("$WHIPTAIL_SCRIPT")
-    WHIPTAIL_EXIT=$?
-    set -e
-    rm -f "$WHIPTAIL_SCRIPT"
-else
-    # Text-based fallback when whiptail is not available
-    echo ""
-    echo "========================================="
-    echo "   SSH Key Selection for RAM OS Access"
-    echo "========================================="
-    echo ""
-    echo "Password authentication is DISABLED."
-    echo "Select SSH public key(s) to authorize:"
-    echo ""
-    
-    if [ -s "$SSH_KEYS_FILE" ]; then
-        while IFS='|' read -r idx comment fullkey; do
-            echo "  [$idx] $comment"
-        done < "$SSH_KEYS_FILE"
-    fi
-    echo "  [NEW] Generate new SSH keypair"
-    echo ""
-    echo "Enter selection(s) separated by spaces (e.g., '1 2' or 'NEW'):"
-    printf "> "
-    read SELECTED
-fi
-
-if [ -z "$SELECTED" ]; then
-    echo "[!] ERROR: No SSH key selected. Cannot continue without SSH access."
-    echo "[!] RAM OS has password authentication disabled."
-    rm -f "$SSH_KEYS_FILE"
-    rm -rf "$INITRAMFS_DIR"
-    exit 1
-fi
-
-# Process selected keys
-AUTHORIZED_KEYS=""
-GENERATE_NEW=false
-
-for selection in $SELECTED; do
-    selection=$(echo "$selection" | tr -d '"')
-    if [ "$selection" = "NEW" ]; then
-        GENERATE_NEW=true
-    else
-        # Find the full key by index
-        fullkey=$(grep "^$selection|" "$SSH_KEYS_FILE" | cut -d'|' -f3)
-        if [ -n "$fullkey" ]; then
-            AUTHORIZED_KEYS="$AUTHORIZED_KEYS$fullkey
-"
-        fi
-    fi
-done
-
-# Generate new keypair if requested
-if [ "$GENERATE_NEW" = "true" ]; then
-    echo ""
-    echo "Generating new Ed25519 SSH keypair..."
-    NEW_KEY_DIR=$(mktemp -d)
-    ssh-keygen -t ed25519 -f "$NEW_KEY_DIR/ram_os_key" -N "" -C "ram-os-access-$(date +%Y%m%d)" >/dev/null 2>&1
-    
-    NEW_PUBKEY=$(cat "$NEW_KEY_DIR/ram_os_key.pub")
-    NEW_PRIVKEY=$(cat "$NEW_KEY_DIR/ram_os_key")
-    AUTHORIZED_KEYS="$AUTHORIZED_KEYS$NEW_PUBKEY
-"
-    
-    # Display private key with warning
-    clear
-    echo ""
-    echo "+==============================================================================+"
-    echo "|                        !!  IMPORTANT - SAVE THIS KEY  !!                     |"
-    echo "+==============================================================================+"
-    echo "|                                                                              |"
-    echo "|  A new SSH keypair has been generated for RAM OS access.                     |"
-    echo "|  Password authentication is DISABLED.                                        |"
-    echo "|                                                                              |"
-    echo "|  WITHOUT THIS PRIVATE KEY, YOU CANNOT ACCESS THE RAM OS!                     |"
-    echo "|                                                                              |"
-    echo "+==============================================================================+"
-    echo ""
-    echo "--- BEGIN PRIVATE KEY (save to a file, e.g. ~/.ssh/ram_os_key) ---"
-    echo ""
-    echo "$NEW_PRIVKEY"
-    echo ""
-    echo "--- END PRIVATE KEY ---"
-    echo ""
-    echo "After saving the key, set permissions with: chmod 600 ~/.ssh/ram_os_key"
-    echo "Then connect with: ssh -i ~/.ssh/ram_os_key root@<server-ip>"
-    echo ""
-    
-    # Wait for user confirmation
-    echo "Press ENTER after you have saved the private key to continue..."
-    read _
-    
-    # Cleanup
-    rm -rf "$NEW_KEY_DIR"
-fi
-
-rm -f "$SSH_KEYS_FILE"
-
-# Write authorized_keys to initramfs
-echo "$AUTHORIZED_KEYS" > "$INITRAMFS_DIR/root/.ssh/authorized_keys"
-chmod 600 "$INITRAMFS_DIR/root/.ssh/authorized_keys"
-# Count non-empty lines as key count
-KEY_COUNT=$(echo "$AUTHORIZED_KEYS" | grep -v '^$' | wc -l)
-echo "[OK] Configured SSH public key for RAM OS access"
-
-# ===== Network Configuration Capture (All Interfaces) =====
-echo ""
-echo "Capturing network configuration for all interfaces..."
-
-# Create network config file in initramfs
-NETWORK_CONFIG="$INITRAMFS_DIR/etc/network_config.sh"
-mkdir -p "$INITRAMFS_DIR/etc"
-
-cat > "$NETWORK_CONFIG" << 'CONFIG_HEADER'
-#!/bin/sh
-# Auto-generated network configuration for RAM OS
-# Mirrors host network setup
-
-# Configure an interface by MAC address
-# Usage: configure_iface "MAC" "IP/CIDR" "GATEWAY" "route1" "route2" ...
-configure_iface() {
-    local target_mac="$1"
-    local ip_cidr="$2"
-    local gateway="$3"
-    shift 3
-    
-    # Find interface by MAC
-    local iface=""
-    for iface_path in /sys/class/net/*; do
-        [ -d "$iface_path" ] || continue
-        local name=$(basename "$iface_path")
-        [ "$name" = "lo" ] && continue
-        
-        local mac=$(cat "$iface_path/address" 2>/dev/null)
-        if [ "$mac" = "$target_mac" ]; then
-            iface="$name"
-            break
-        fi
-    done
-    
-    if [ -z "$iface" ]; then
-        echo "WARNING: No interface found with MAC $target_mac"
-        return 1
-    fi
-    
-    echo "Configuring $iface (MAC: $target_mac)..."
-    
-    # Parse IP and CIDR
-    local ip=$(echo "$ip_cidr" | cut -d/ -f1)
-    local cidr=$(echo "$ip_cidr" | cut -d/ -f2)
-    
-    # Convert CIDR to netmask
-    local netmask
-    case "$cidr" in
-        32) netmask="255.255.255.255" ;;
-        31) netmask="255.255.255.254" ;;
-        30) netmask="255.255.255.252" ;;
-        29) netmask="255.255.255.248" ;;
-        28) netmask="255.255.255.240" ;;
-        27) netmask="255.255.255.224" ;;
-        26) netmask="255.255.255.192" ;;
-        25) netmask="255.255.255.128" ;;
-        24) netmask="255.255.255.0" ;;
-        16) netmask="255.255.0.0" ;;
-        8) netmask="255.0.0.0" ;;
-        *) netmask="255.255.255.0" ;;
-    esac
-    
-    # Bring interface up and configure IP
-    ifconfig "$iface" "$ip" netmask "$netmask" up
-    echo "  IP: $ip/$cidr"
-    
-    # For /32, add host route to gateway first
-    if [ "$cidr" = "32" ] && [ -n "$gateway" ]; then
-        ip route add "$gateway" dev "$iface" 2>/dev/null || true
-    fi
-    
-    # Add gateway route if specified
-    if [ -n "$gateway" ]; then
-        ip route add default via "$gateway" dev "$iface" 2>/dev/null || true
-        echo "  Gateway: $gateway"
-    fi
-    
-    # Add additional routes
-    while [ $# -gt 0 ]; do
-        local route="$1"
-        shift
-        if echo "$route" | grep -q ' via '; then
-            local dest=$(echo "$route" | cut -d' ' -f1)
-            local via=$(echo "$route" | cut -d' ' -f3)
-            ip route add "$dest" via "$via" dev "$iface" 2>/dev/null || true
-        else
-            ip route add "$route" dev "$iface" 2>/dev/null || true
-        fi
-        echo "  Route: $route"
-    done
-    
-    return 0
-}
-
-# Interface configurations (generated from host)
-CONFIG_HEADER
-
-IFACE_COUNT=0
-
-# Iterate through all interfaces with IPv4 addresses
-for iface in $(ip -4 addr show | grep -E '^[0-9]+:' | awk -F: '{print $2}' | tr -d ' '); do
-    # Skip loopback
-    [ "$iface" = "lo" ] && continue
-    
-    # Get IP for this interface
-    iface_ip=$(ip -4 addr show "$iface" 2>/dev/null | grep inet | awk '{print $2}' | head -1)
-    [ -z "$iface_ip" ] && continue
-    
-    # Get MAC address
-    iface_mac=$(cat /sys/class/net/$iface/address 2>/dev/null)
-    [ -z "$iface_mac" ] && continue
-    
-    # Get gateway for this interface (default route or first via route)
-    iface_gw=$(ip route show default dev "$iface" 2>/dev/null | awk '{print $3}' | head -1)
-    if [ -z "$iface_gw" ]; then
-        iface_gw=$(ip route show dev "$iface" 2>/dev/null | grep via | awk '{print $3}' | head -1)
-    fi
-    
-    echo "[OK] $iface: $iface_ip (MAC: $iface_mac)"
-    
-    # Collect routes for this interface
-    routes=""
-    while read -r route; do
-        # Skip default routes (handled by gateway)
-        echo "$route" | grep -q '^default' && continue
-        
-        # Extract destination and via
-        dest=$(echo "$route" | awk '{print $1}')
-        if echo "$route" | grep -q 'via'; then
-            via=$(echo "$route" | sed -n 's/.*via \([0-9.]*\).*/\1/p')
-            routes="$routes \"$dest via $via\""
-        elif echo "$route" | grep -q 'scope link'; then
-            routes="$routes \"$dest\""
-        fi
-    done << EOF
-$(ip route show dev "$iface" 2>/dev/null)
-EOF
-    
-    # Write configuration call
-    echo "configure_iface \"$iface_mac\" \"$iface_ip\" \"$iface_gw\" $routes" >> "$NETWORK_CONFIG"
-    
-    IFACE_COUNT=$((IFACE_COUNT + 1))
-done
-
-chmod +x "$NETWORK_CONFIG"
-echo "[OK] Captured configuration for $IFACE_COUNT interface(s)"
-
-echo ""
-echo "Repacking initramfs with SSH and network configuration..."
-echo "(This may take a moment...)"
-(cd "$INITRAMFS_DIR" && find . | cpio -H newc -o 2>/dev/null | zstd -1 > "$TEMP_DIR/$INITRAMFS.new")
-mv "$TEMP_DIR/$INITRAMFS.new" "$TEMP_DIR/$INITRAMFS"
-rm -rf "$INITRAMFS_DIR"
-echo "[OK] Initramfs repacked successfully"
-echo ""
-
-# Load kexec with kernel configuration
-echo ""
-echo "Loading kernel..."
-CMDLINE="rdinit=/init rw quiet"
-echo "[OK] Kernel cmdline: $CMDLINE"
-
-if ! "$KEXEC_CMD" -l "$KERNEL" --initrd="$INITRAMFS" --append="$CMDLINE" 2>&1; then
-    echo ""
-    echo "[!] ERROR: kexec load failed"
-    echo "    If Secure Boot error, try: kexec -s -l ..."
-    rm -rf "$TEMP_DIR"
-    exit 1
-fi
-
-echo ""
-echo "=== Ready to Boot ==="
-echo "System will reboot into RAM."
-echo "Network: IP will be inherited from this host ($HOST_IP)"
-echo "SSH will be available on port 22 (same IP)."
-echo ""
-printf "Execute kexec now? (y/N): "
-read REPLY
-echo
-
-case "$REPLY" in
-    [Yy]|[Yy][Ee][Ss])
-    rm -rf "$TEMP_DIR"
-    echo "Booting..."
-    "$KEXEC_CMD" -e
-    ;;
-    *)
-    echo "Aborted. To boot manually: $KEXEC_CMD -e"
-    echo "Temp files in: $TEMP_DIR"
-    ;;
-esac
-
-exit 0
-__ARCHIVE_START__
-INSTALLER_HEADER
-
-    # Append the tar archive to the installer (no compression - initramfs is already zstd-compressed)
-    tar -cf - -C /boot "$(basename $KERNEL_IMAGE)" -C /tmp "$(basename $CUSTOM_INITRAMFS)" >> "$INSTALLER_OUTPUT"
-    
     chmod +x "$INSTALLER_OUTPUT"
     local installer_size=$(du -h "$INSTALLER_OUTPUT" | cut -f1)
     print_status "Self-extracting installer created: $INSTALLER_OUTPUT ($installer_size)"
-    
-    if load_kexec; then
-        echo ""
-        echo "=== SUCCESS ==="
-        echo "ZFS RAM system is ready!"
-        echo ""
-        echo "Kernel version: $KERNEL_VERSION"
-        echo ""
-        echo "File created:"
-        echo "  $INSTALLER_OUTPUT ($installer_size)"
-        echo ""
-        echo "=== FOR REMOTE DEPLOYMENT ==="
-        echo "Upload installer to your file server, then on target:"
-        echo "  curl -L -o /tmp/zfs-ram-boot.sh https://your-server.com/zfs-ram-boot.sh"
-        echo "  chmod +x /tmp/zfs-ram-boot.sh"
-        echo "  sudo /tmp/zfs-ram-boot.sh"
-        echo ""
-    else
-        print_error "Failed to create RAM system"
+
+    # Validate and export the bundle
+    if ! test_initramfs; then
+        print_error "Initramfs test failed"
         exit 1
     fi
+    if [ "$OUTPUT_DIR" != "$(dirname "$INSTALLER_OUTPUT")" ]; then
+        mkdir -p "$OUTPUT_DIR"
+        cp "$INSTALLER_OUTPUT" "$OUTPUT_DIR/"
+        INSTALLER_OUTPUT="$OUTPUT_DIR/$(basename "$INSTALLER_OUTPUT")"
+    fi
+    # Sidecar checksum for manual verification after download
+    (cd "$(dirname "$INSTALLER_OUTPUT")" && sha256sum "$(basename "$INSTALLER_OUTPUT")" > "$(basename "$INSTALLER_OUTPUT").sha256")
+    echo ""
+    echo "=== BUILD SUCCESS ==="
+    echo "Kernel version: $KERNEL_VERSION"
+    echo ""
+    echo "Bundle created:"
+    echo "  $INSTALLER_OUTPUT ($installer_size)"
+    echo ""
+    echo "=== DEPLOYMENT ==="
+    echo "Copy the bundle to your target server, then:"
+    echo "  scp zfs-ram-boot.sh root@server:/tmp/"
+    echo "  ssh root@server 'chmod +x /tmp/zfs-ram-boot.sh && /tmp/zfs-ram-boot.sh'"
+    echo ""
 }
 
 # Cleanup

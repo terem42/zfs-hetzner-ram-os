@@ -13,7 +13,8 @@ screen -r zfs
 To detach from screen console, hit Ctrl-d then a
 end_header_info
 
-set -euo pipefail
+# -E (errtrace) so the ERR trap fires inside functions too
+set -Eeuo pipefail
 
 # ---- Configuration ----
 # These will be set by user input
@@ -46,6 +47,9 @@ BOOT_PART=""
 ZFS_PART=""
 REPLICATED_STORAGE_PART=""
 DISK_SIZE=""
+TEMP_STAGE=""
+CURRENT_STAGE="startup"
+CLEANUP_DONE=0
 
 # ---- User Input Functions ----
 function setup_whiptail_colors {
@@ -691,7 +695,26 @@ function partition_disk {
 function create_zfs_pool {
     echo "======= Creating ZFS pool =========="
     modprobe zfs
-    
+
+    # Re-run support: a pool left imported by an aborted install would make
+    # zpool create fail mid-way - offer to remove it first
+    if zpool list "$ZFS_POOL" &>/dev/null; then
+        echo "WARNING: ZFS pool '$ZFS_POOL' is already imported (leftover from an aborted run?)"
+        local reply=""
+        read -r -p "Destroy existing pool '$ZFS_POOL' and continue? (y/N): " reply
+        case "$reply" in
+            [Yy]*)
+                zfs umount -a 2>/dev/null || true
+                zpool destroy -f "$ZFS_POOL"
+                echo "✓ Existing pool destroyed"
+                ;;
+            *)
+                echo "Aborting - existing pool left untouched."
+                exit 1
+                ;;
+        esac
+    fi
+
     zpool create -f -o ashift=12 \
     -o cachefile="none" \
     -O compression=lz4 \
@@ -759,18 +782,7 @@ function bootstrap_ubuntu_system {
     echo "======= Bootstrapping Ubuntu to temporary directory =========="
     TEMP_STAGE=$(mktemp -d)
     echo "Created temporary staging directory: $TEMP_STAGE"
-    
-    # Cleanup function for temp directory
-    cleanup_temp_stage() {
-        if [ -d "$TEMP_STAGE" ]; then
-            echo "Cleaning up temporary staging directory..."
-            rm -rf "$TEMP_STAGE"
-        fi
-    }
-    
-    # Add trap to ensure cleanup on script exit
-    trap cleanup_temp_stage EXIT
-    
+
     # Verify ubuntu-keyring is available (included in initramfs from Ubuntu build host)
     if [ ! -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
         echo "ERROR: Ubuntu keyring not found at /usr/share/keyrings/ubuntu-archive-keyring.gpg"
@@ -811,7 +823,6 @@ function bootstrap_ubuntu_system {
 
     # Clean up temp directory
     cleanup_temp_stage
-    trap - EXIT
 }
 
 function setup_chroot_environment {
@@ -1303,6 +1314,44 @@ function export_zfs_pool {
     fi
 }
 
+function cleanup_temp_stage {
+    if [ -n "${TEMP_STAGE:-}" ] && [ -d "$TEMP_STAGE" ]; then
+        echo "Cleaning up temporary staging directory..."
+        rm -rf "$TEMP_STAGE"
+        TEMP_STAGE=""
+    fi
+}
+
+# Global failure handler: armed (via trap ERR/EXIT) once the install starts
+# making destructive changes. Unwinds bind mounts, ZFS mounts and the
+# imported pool so a failed install leaves the system safe to re-run.
+function on_install_failure {
+    local exit_code=$?
+    [ "$CLEANUP_DONE" -eq 1 ] && exit "$exit_code"
+    if [ "$exit_code" -eq 0 ]; then
+        return 0
+    fi
+    CLEANUP_DONE=1
+    trap - ERR EXIT
+
+    echo ""
+    echo "======================================================================"
+    echo "!! INSTALLATION FAILED during stage: $CURRENT_STAGE (exit $exit_code)"
+    echo "======================================================================"
+    echo "Unwinding partial state so the installer can be safely re-run..."
+
+    cleanup_temp_stage || true
+    if [ -n "${ZFS_POOL:-}" ]; then
+        unmount_chroot_environment || true
+        unmount_all_datasets_and_partitions || true
+        export_zfs_pool || true
+    fi
+
+    echo ""
+    echo "Cleanup finished. Fix the issue above, then re-run: $0"
+    exit "$exit_code"
+}
+
 function show_final_instructions {
     echo ""
     echo "=========================================="
@@ -1342,50 +1391,71 @@ function show_final_instructions {
 # ---- Main Execution Function ----
 function main {
     echo "Starting ZFS Ubuntu installation on Hetzner Cloud..."
-    
+
     # Phase 0: User input
     get_user_input
-    
+
     # Phase 1: System detection and preparation
     detect_efi
     find_install_disk
-    
+
     # Show summary and get final confirmation
     show_summary_and_confirm
-    
+
+    # From here on the install makes destructive changes: unwind partial
+    # state (mounts, imported pool) on any failure so a re-run is safe
+    trap on_install_failure ERR EXIT
+
+    CURRENT_STAGE="kernel cleanup"
     remove_unused_kernels
-    
+
     # Phase 2: Disk partitioning and ZFS setup
+    CURRENT_STAGE="disk partitioning"
     partition_disk
+    CURRENT_STAGE="ZFS pool creation"
     create_zfs_pool
-    
+
     # Phase 3: System bootstrap
+    CURRENT_STAGE="Ubuntu bootstrap (debootstrap)"
     bootstrap_ubuntu_system
+    CURRENT_STAGE="chroot setup"
     setup_chroot_environment
-    
+
     # Phase 4: System configuration
+    CURRENT_STAGE="base system configuration"
     configure_basic_system
+    CURRENT_STAGE="package installation"
     install_system_packages
+    CURRENT_STAGE="SSH configuration"
     configure_ssh
+    CURRENT_STAGE="root credentials"
     set_root_credentials
+    CURRENT_STAGE="system services"
     configure_system_services
+    CURRENT_STAGE="network configuration"
     configure_networking
-    
+
     # Phase 5: Bootloader setup
+    CURRENT_STAGE="bootloader setup"
     configure_bootloader
-    
+
     # Phase 6: Cleanup and finalization
+    CURRENT_STAGE="cleanup and finalization"
     unmount_chroot_environment
-    finalize_system_resolved    
+    finalize_system_resolved
     unmount_all_datasets_and_partitions
-    
-    # Phase 7: Final mountpoints and export    
+
+    # Phase 7: Final mountpoints and export
+    CURRENT_STAGE="final mountpoints and pool export"
     set_final_mountpoints
-    
+
     export_zfs_pool
-    
+
+    # Success - disarm the failure handler before rebooting
+    trap - ERR EXIT
+
     show_final_instructions
-    
+
     reboot
 }
 

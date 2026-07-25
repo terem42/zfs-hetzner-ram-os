@@ -1,0 +1,21 @@
+#!/bin/sh
+# Supervised dropbear launcher - respawned by busybox init (see /etc/inittab)
+# if dropbear ever crashes, so the SSH lifeline heals itself.
+
+mkdir -p /var/run/dropbear /root/.ssh /etc/dropbear
+
+# Host keys are normally injected at deploy time; generate one as fallback
+if [ ! -f /etc/dropbear/dropbear_rsa_host_key ] && \
+   [ ! -f /etc/dropbear/dropbear_ecdsa_host_key ] && \
+   [ ! -f /etc/dropbear/dropbear_ed25519_host_key ]; then
+    echo "WARNING: No SSH host keys found, generating new ones..."
+    dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key 2>/dev/null || \
+        dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key -s 2048 2>/dev/null || \
+        echo "WARNING: failed to generate an SSH host key"
+fi
+
+echo "SSH running on port 22 (key-only authentication, passwords disabled)"
+
+# -F = foreground (required for supervision), -R = generate missing keys,
+# -E = log to stderr, -s = disable password logins
+exec dropbear -F -R -E -s -p 22

@@ -1,0 +1,359 @@
+#!/bin/busybox sh
+
+# Mount essential filesystems
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+# Setup tmpfs with size limits for RAM disk areas
+mount -t tmpfs -o size=1G tmpfs /tmp
+mount -t tmpfs -o size=64M tmpfs /run
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+
+# Additional tmpfs mounts for package management
+mkdir -p /var/tmp /var/cache/apt/archives
+mount -t tmpfs -o size=128M tmpfs /var/tmp
+mount -t tmpfs -o size=512M tmpfs /var/cache/apt
+
+# Set up environment
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root
+export LD_LIBRARY_PATH=/lib:/usr/lib:/lib64:/usr/lib64
+
+# SSL certificate paths for wget/curl (BusyBox wget needs these explicitly)
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+export SSL_CERT_DIR=/etc/ssl/certs
+
+# Set locale environment (C.utf8 is always available if copied)
+export LANG=C.utf8
+export LC_ALL=C.utf8
+
+# Set terminal type for curses-based programs (htop, nano, whiptail, etc.)
+# Use xterm-256color instead of linux for better UTF-8 line drawing
+export TERM=xterm-256color
+
+# Fix ncurses/whiptail line drawing in console (use UTF-8 box drawing instead of ACS)
+export NCURSES_NO_UTF8_ACS=1
+
+# Configure keyboard layout (German default)
+setup_keyboard() {
+    echo "Configuring keyboard layout..."
+    
+    # Load keyboard map if loadkeys is available
+    if command -v loadkeys >/dev/null 2>&1; then
+        # Try to load the cached keymap from console-setup (Ubuntu/Debian style)
+        if [ -f /etc/console-setup/cached_UTF-8_del.kmap.gz ]; then
+            zcat /etc/console-setup/cached_UTF-8_del.kmap.gz | loadkeys - 2>/dev/null && \
+                echo "Loaded keyboard layout from console-setup" || \
+                echo "Failed to load cached keymap"
+        # Fallback to traditional German keymap
+        elif loadkeys de-latin1 2>/dev/null; then
+            echo "Loaded German keyboard layout"
+        else
+            echo "German keymap not available, using default"
+        fi
+    else
+        echo "loadkeys not available, keyboard will use default layout"
+    fi
+    
+    # Create keyboard switching aliases
+    echo "Creating keyboard layout shortcuts..."
+    cat >> /root/.profile << 'KBDEOF'
+# Keyboard layout switching aliases
+# NOTE: These are only needed for physical console or KVM access.
+#       SSH sessions use your local machine's keyboard layout automatically.
+alias kbd-de='loadkeys de-latin1 2>/dev/null && echo "Switched to German keyboard"'
+alias kbd-fr='loadkeys fr-latin1 2>/dev/null && echo "Switched to French keyboard"'
+alias kbd-ru='loadkeys ru 2>/dev/null && echo "Switched to Russian keyboard"'
+alias kbd-us='loadkeys us 2>/dev/null && echo "Switched to US keyboard"'
+
+# Source .bashrc for login shells
+if [ -n "$BASH_VERSION" ]; then
+    if [ -f "$HOME/.bashrc" ]; then
+        . "$HOME/.bashrc"
+    fi
+fi
+KBDEOF
+}
+
+setup_keyboard
+
+echo "=== Minimal RAM System ==="
+echo "Kernel: $(uname -r)"
+busybox | head -1
+[ -f /etc/ram-os-release ] && cat /etc/ram-os-release
+
+# Load essential modules
+load_modules() {
+    echo "Loading kernel modules..."
+    modprobe zfs 2>/dev/null && echo "Loaded ZFS" || echo "ZFS module not available"
+    
+    # Load block device modules
+    modprobe nvme 2>/dev/null
+    modprobe scsi_mod 2>/dev/null
+    modprobe sd_mod 2>/dev/null
+    modprobe virtio_blk 2>/dev/null
+    
+    # Load network modules
+    modprobe virtio_net 2>/dev/null
+    modprobe e1000 2>/dev/null
+    modprobe e1000e 2>/dev/null
+    modprobe igb 2>/dev/null
+    modprobe ixgbe 2>/dev/null
+    modprobe r8169 2>/dev/null
+    modprobe tg3 2>/dev/null
+
+    # Hyper-V guest support (Gen1/Gen2 VMs): VMBus core, synthetic NIC/disk,
+    # guest services, keyboard and framebuffer console
+    modprobe hv_vmbus 2>/dev/null
+    modprobe hv_netvsc 2>/dev/null
+    modprobe hv_storvsc 2>/dev/null
+    modprobe hv_utils 2>/dev/null
+    modprobe hyperv_keyboard 2>/dev/null
+    modprobe hyperv_fb 2>/dev/null || modprobe hyperv_drm 2>/dev/null
+
+    # Autoload drivers for detected PCI devices via modalias - covers any
+    # bundled NIC/storage driver the explicit list above missed
+    for modalias in /sys/bus/pci/devices/*/modalias; do
+        [ -f "$modalias" ] && modprobe "$(cat "$modalias")" 2>/dev/null
+    done
+}
+
+# Parse kernel command line for IP parameters (ip=<client-ip>::<gateway>:<netmask>:<hostname>:<device>:off)
+parse_cmdline_ip() {
+    local cmdline="$(cat /proc/cmdline)"
+    
+    # Look for ip= parameter in kernel cmdline
+    for param in $cmdline; do
+        case "$param" in
+            ip=*)
+                echo "${param#ip=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Parse kernel command line for network MAC (netmac=<mac>)
+parse_cmdline_mac() {
+    local cmdline="$(cat /proc/cmdline)"
+    
+    for param in $cmdline; do
+        case "$param" in
+            netmac=*)
+                echo "${param#netmac=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Find interface by MAC address (handles name differences between systemd/legacy)
+find_iface_by_mac() {
+    local target_mac="$1"
+    [ -z "$target_mac" ] && return 1
+    
+    for iface_path in /sys/class/net/*; do
+        [ -d "$iface_path" ] || continue
+        local iface=$(basename "$iface_path")
+        [ "$iface" = "lo" ] && continue
+        
+        local mac=$(cat "$iface_path/address" 2>/dev/null)
+        if [ "$mac" = "$target_mac" ]; then
+            echo "$iface"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Convert CIDR to netmask
+cidr_to_netmask() {
+    local cidr=$1
+    case "$cidr" in
+        32) echo "255.255.255.255" ;;
+        31) echo "255.255.255.254" ;;
+        30) echo "255.255.255.252" ;;
+        29) echo "255.255.255.248" ;;
+        28) echo "255.255.255.240" ;;
+        27) echo "255.255.255.224" ;;
+        26) echo "255.255.255.192" ;;
+        25) echo "255.255.255.128" ;;
+        24) echo "255.255.255.0" ;;
+        23) echo "255.255.254.0" ;;
+        22) echo "255.255.252.0" ;;
+        21) echo "255.255.248.0" ;;
+        20) echo "255.255.240.0" ;;
+        16) echo "255.255.0.0" ;;
+        8) echo "255.0.0.0" ;;
+        *) echo "255.255.255.0" ;;
+    esac
+}
+
+# Network setup using DHCP or inherited IP from kernel cmdline
+setup_network() {
+    echo "Setting up network..."
+    
+    # Coldplug: trigger device discovery for all devices (needed without udev)
+    # This ensures network interfaces appear even with builtin drivers
+    echo "Triggering device discovery..."
+    for uevent in /sys/class/net/*/uevent /sys/bus/*/devices/*/uevent; do
+        [ -f "$uevent" ] && echo add > "$uevent" 2>/dev/null || true
+    done
+    # Small delay for devices to settle
+    sleep 1
+    
+    # Bring up loopback
+    ifconfig lo 127.0.0.1 netmask 255.0.0.0 up
+    
+    # Use network config file if available (multi-interface support)
+    if [ -x /etc/network_config.sh ]; then
+        echo "Configuring network from captured config..."
+        . /etc/network_config.sh
+        
+        # Configure DNS
+        echo "Configuring DNS servers..."
+        # Use DNS from initramfs if available, else use public resolvers
+        if [ -f /etc/resolv.conf ] && grep -q nameserver /etc/resolv.conf; then
+            echo "Using injected DNS configuration"
+        else
+            cat > /etc/resolv.conf << 'DNS_CONF'
+# DNS configuration for RAM OS
+nameserver 8.8.8.8
+nameserver 1.1.1.1
+nameserver 8.8.4.4
+nameserver 2001:4860:4860::8888
+nameserver 2606:4700:4700::1111
+DNS_CONF
+            echo "DNS configured with public resolvers"
+        fi
+    else
+        # Fallback: DHCP on first interface
+        echo "No network config found, falling back to DHCP..."
+        
+        local iface=""
+        for potential_iface in /sys/class/net/eth* /sys/class/net/en*; do
+            if [ -d "$potential_iface" ]; then
+                iface=$(basename "$potential_iface")
+                echo "Found interface: $iface"
+                break
+            fi
+        done
+        
+        if [ -z "$iface" ]; then
+            echo "No Ethernet interface found"
+            return 1
+        fi
+        
+        ifconfig "$iface" up
+        
+        # Create simple udhcpc script for BusyBox
+        mkdir -p /usr/share/udhcpc
+        cat > /usr/share/udhcpc/default.script << 'DHCP_SCRIPT'
+#!/bin/sh
+case "$1" in
+    deconfig)
+        ifconfig "$interface" 0.0.0.0
+        ;;
+    bound|renew)
+        ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+        if [ -n "$router" ]; then
+            while route del default gw 0.0.0.0 dev "$interface" 2>/dev/null; do :; done
+            for gw in $router; do
+                route add default gw "$gw" dev "$interface"
+            done
+        fi
+        if [ -n "$dns" ]; then
+            echo -n > /etc/resolv.conf
+            for ns in $dns; do
+                echo "nameserver $ns" >> /etc/resolv.conf
+            done
+        fi
+        ;;
+esac
+DHCP_SCRIPT
+        chmod +x /usr/share/udhcpc/default.script
+        
+        if udhcpc -i "$iface" -t 10 -T 3 -n -q -s /usr/share/udhcpc/default.script; then
+            echo "DHCP successful"
+        else
+            echo "DHCP failed, no IP configured"
+            return 1
+        fi
+    fi
+    
+    # Show configuration summary
+    echo ""
+    echo "Network configuration complete:"
+    for iface in /sys/class/net/*; do
+        name=$(basename "$iface")
+        [ "$name" = "lo" ] && continue
+        ip=$(ifconfig "$name" 2>/dev/null | grep 'inet ' | awk '{print $2}' | cut -d: -f2)
+        [ -n "$ip" ] && echo "  $name: $ip"
+        ip6=$(ip -6 addr show "$name" 2>/dev/null | awk '/inet6/ && !/fe80/ {print $2}' | head -1)
+        [ -n "$ip6" ] && echo "  $name: $ip6 (IPv6)"
+    done
+    echo ""
+    
+    return 0
+}
+
+# ZFS import
+import_zfs() {
+    echo "Checking for ZFS pools..."
+    if command -v zpool >/dev/null 2>&1; then
+        zpool import -a -N 2>/dev/null && echo "Imported ZFS pools" || echo "No ZFS pools found"
+    else
+        echo "ZFS tools not available"
+    fi
+}
+
+# Main boot sequence
+echo "Starting main boot sequence..."
+
+# Load kernel modules
+load_modules
+
+# Setup network
+if setup_network; then
+    # Import ZFS pools
+    import_zfs
+
+    # Get current IP for display
+    current_ip=$(cat /tmp/obtained_ip 2>/dev/null || ifconfig | grep 'inet ' | grep -v '127.0.0.1' | awk '{print $2}' | head -1 | sed 's/addr://')
+    
+    echo ""
+    echo "=== ZFS Installation System Ready ==="
+    echo "IP Address: $current_ip"
+    echo "SSH: ssh root@$current_ip"
+    echo ""
+    echo "SECURITY NOTE:"
+    echo "  Password authentication is DISABLED. You must use the SSH key"
+    echo "  that was packaged into this initramfs during build."
+    echo "  (Same key you used to build create-ram-os.sh)"
+    echo ""
+    echo "Available tools:"
+    echo "  - Disk: sgdisk, parted, mkfs.fat, mkfs.ext4"
+    echo "  - ZFS: zpool, zfs, zdb, zgenhostid"
+    echo "  - Package: apt, dpkg, debootstrap"
+    echo "  - Download: curl, wget, rsync"
+    echo "  - System: udevadm, systemctl, resolvectl"
+    echo "  - UI: whiptail"
+    echo ""
+    echo "Installation script: /root/install_os.sh"
+    echo "Run: /root/install_os.sh"
+    echo ""
+else
+    echo "Network setup failed"
+fi
+
+# Hand off PID 1 to busybox init, which supervises dropbear and the console
+# shell via /etc/inittab (respawns them if they die) and handles safe
+# shutdown through /sbin/ramos-shutdown.
+echo ""
+echo "System is running. Use 'poweroff' or 'reboot' command to shutdown."
+echo "Handing off to busybox init (services supervised via /etc/inittab)."
+exec /bin/busybox init

@@ -31,35 +31,18 @@ jobs:
           PREV_TAG=$(git describe --tags --abbrev=0 ${{ github.ref_name }}^ 2>/dev/null || echo "initial")
           echo "prev_tag=${PREV_TAG}" >> $GITHUB_OUTPUT
 
-      - name: Install dependencies
+      - name: Build RAM OS bundle (containerized)
+        run: |
+          sudo ./build-in-container.sh
+          sudo chown -R "$USER:$USER" output
+          cp output/zfs-ram-boot.sh ./zfs-ram-boot-${{ env.VERSION }}.sh
+          sha256sum zfs-ram-boot-${{ env.VERSION }}.sh > zfs-ram-boot-${{ env.VERSION }}.sh.sha256
+
+      - name: Boot test
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            busybox-static \
-            dropbear-bin \
-            kexec-tools \
-            zstd \
-            zfsutils-linux \
-            debootstrap \
-            gdisk \
-            parted \
-            dosfstools \
-            e2fsprogs \
-            whiptail \
-            gcc \
-            libc6-dev \
-            curl \
-            wget \
-            rsync \
-            cpio
-
-      - name: Build RAM OS bundle
-        run: |
-          sudo ./create-ram-os.sh
-          
-          # Copy artifact to workspace
-          sudo cp /tmp/zfs-ram-boot.sh ./zfs-ram-boot-${{ env.VERSION }}.sh
-          sudo chown $USER:$USER ./zfs-ram-boot-${{ env.VERSION }}.sh
+          sudo apt-get install -y qemu-system-x86
+          ./test-boot.sh
 
       - name: Generate changelog
         id: changelog
@@ -119,5 +102,6 @@ jobs:
           prerelease: false
           files: |
             zfs-ram-boot-${{ env.VERSION }}.sh
+            zfs-ram-boot-${{ env.VERSION }}.sh.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -100,9 +100,14 @@ This prevents filesystem corruption even when ZFS pools or other mounts are acti
 ## 📋 Requirements
 
 ### Build System
-- Ubuntu/Debian with root access
-- Required packages: `busybox-static`, `dropbear-bin`, `kexec-tools`, `zstd`, `debootstrap`
-- Internet connection for downloading ZFS Boot Menu
+
+The build is fully containerized — it runs inside an Ubuntu 24.04 container, so any host distro works (Fedora, Arch, Ubuntu, ...):
+
+- `podman` (Fedora default) or `docker`
+- root access (rootless podman cannot create the device nodes the initramfs needs; the wrapper re-runs itself with `sudo` automatically)
+- an internet connection during the build
+
+The bundled kernel, ZFS modules, and all userland binaries come from the container image — nothing from the build host ends up in the bundle, which makes builds reproducible across machines.
 
 ### Target Server
 - x86_64 architecture
@@ -115,17 +120,16 @@ This prevents filesystem corruption even when ZFS pools or other mounts are acti
 ### 1. Build RAM OS Image
 
 ```bash
-# On your build machine
-sudo ./create-ram-os.sh
+sudo ./build-in-container.sh
 ```
 
-Creates `/tmp/zfs-ram-boot.sh` - a complete self-extracting RAM OS image (~43MB) containing kernel, initramfs, and all tools.
+This builds the Ubuntu 24.04 builder image (with its own Ubuntu kernel, ZFS modules, and NIC firmware) and runs `create-ram-os.sh` inside it, producing `./output/zfs-ram-boot.sh` — a complete self-extracting RAM OS image (~56MB) containing kernel, initramfs, and all tools. An alternative output directory can be passed as the first argument.
 
 ### 2. Deploy to Target Server
 
 ```bash
 # Copy bundle to target server
-scp /tmp/zfs-ram-boot.sh root@server:/tmp/
+scp output/zfs-ram-boot.sh root@server:/tmp/
 
 # SSH to server and execute
 ssh root@server
@@ -166,10 +170,59 @@ Follow the interactive prompts to configure:
 
 ```
 ram_os/
-├── create-ram-os.sh    # RAM OS builder and bundle creator
-├── install_os.sh       # ZFS root installation script
-└── README.md           # This file
+├── create-ram-os.sh        # RAM OS builder (runs inside the build container)
+├── build-in-container.sh   # Build entry point (podman/docker)
+├── Dockerfile              # Ubuntu 24.04 builder image definition
+├── test-boot.sh            # QEMU boot test for the built bundle
+├── initramfs/
+│   ├── init                # RAM OS PID-1 boot script
+│   ├── inittab             # busybox init supervision table
+│   ├── dropbear-run        # supervised SSH daemon launcher
+│   └── ramos-shutdown      # shared shutdown cleanup
+├── deploy/
+│   └── bootstrap-header.sh # self-extracting installer header (deploy logic)
+├── install_os.sh           # ZFS root installation script
+└── README.md               # This file
 ```
+
+## 🧪 Testing
+
+Every build can be boot-tested in QEMU without touching a real server:
+
+```bash
+./test-boot.sh              # needs qemu-system-x86; uses KVM when available
+```
+
+It boots the bundle's kernel + initramfs twice — with virtio-net (builtin
+driver) and with e1000e (loaded as a kernel module) — and asserts that ZFS
+loads, DHCP succeeds, and dropbear answers on SSH. CI runs the same test on
+every push and before every release.
+
+The build itself also runs chroot smoke tests on the assembled initramfs
+(busybox, bash, dropbear, zpool, curl) so missing libraries fail the build
+instead of the boot.
+
+## 🛡️ Reliability & Integrity
+
+- **Supervised SSH** — busybox init respawns dropbear if it ever dies
+  (verify on a live system: `kill $(pidof dropbear)`, then reconnect).
+- **Safe shutdown** — `reboot`/`poweroff` sync, export ZFS pools, and unmount
+  before acting.
+- **Bundle self-check** — `zfs-ram-boot.sh` verifies the sha256 of its
+  embedded payload before extracting, and a `.sha256` sidecar is emitted for
+  manual verification after download.
+- **Modern kexec** — the deploy script tries `kexec -s` (kexec_file_load,
+  works under Secure Boot/lockdown with signed kernels) before falling back
+  to the legacy syscall.
+- **Reproducible builds** — identical inputs (same git commit, same builder
+  image) produce a byte-identical bundle.
+- **Failure-safe installer** — if `install_os.sh` fails mid-way it unwinds
+  chroot binds, ZFS mounts, and the imported pool, and it can be safely
+  re-run (a leftover pool from an aborted run is detected and can be
+  destroyed on confirmation).
+- **Identity manifest** — a booted RAM OS reports its build in
+  `/etc/ram-os-release`; the full package list is in
+  `/etc/ram-os-packages.txt`.
 
 ## 🔧 Compatibility
 
@@ -179,6 +232,8 @@ ram_os/
 | **Boot Mode** | EFI, BIOS (legacy) |
 | **Target OS** | Ubuntu 24.04 LTS (Noble) |
 | **Filesystems** | ZFS (root), FAT32 (EFI), ext4 |
+| **NICs** | Full Ubuntu ethernet driver set (Intel, Realtek, Broadcom, ... incl. firmware) + PCI modalias autoload |
+| **Virtualization** | KVM/QEMU (virtio), Hyper-V (VMBus: hv_netvsc, hv_storvsc, framebuffer console) |
 | **Cloud Providers** | Hetzner, OVH, Scaleway, any with kexec |
 
 ## 🐛 Troubleshooting
