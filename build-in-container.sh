@@ -32,9 +32,13 @@ else
     exit 1
 fi
 
-# The build creates device nodes (mknod) inside the initramfs, which rootless
-# podman cannot do. Re-exec with sudo for rootful podman. (docker is fine
-# unprivileged: its daemon runs as root and grants CAP_MKNOD by default.)
+# The build creates device nodes (mknod) inside the initramfs. Rootless podman
+# cannot do that at all, so re-exec with sudo for rootful podman. Rootful is
+# necessary but NOT sufficient: podman drops CAP_MKNOD from its default set,
+# so the run below also passes --cap-add=MKNOD. Without it mknod fails, the
+# image ships with no device nodes, and programs run under `chroot` during the
+# build create regular files at /dev/null and /dev/urandom instead - which also
+# made every build byte-different.
 if [ "$RUNTIME" = "podman" ] && [ "$EUID" -ne 0 ]; then
     echo "[i] Rootless podman cannot create device nodes; re-running with sudo..."
     exec sudo CONTAINER_RUNTIME=podman "$0" "$@"
@@ -61,6 +65,7 @@ SOURCE_DATE_EPOCH=$(git -C "$SCRIPT_DIR" log -1 --format=%ct 2>/dev/null || echo
 # :z relabels the mounts for SELinux hosts (Fedora); harmless elsewhere
 echo "[+] Running build (output -> $OUTPUT_DIR, git $GIT_REV)..."
 "$RUNTIME" run --rm $TTY_FLAGS \
+    --cap-add=MKNOD \
     -v "$SCRIPT_DIR:/src:ro,z" \
     -v "$OUTPUT_DIR:/output:z" \
     -e OUTPUT_DIR=/output \

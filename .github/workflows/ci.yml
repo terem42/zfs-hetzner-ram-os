@@ -16,15 +16,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
 
-      - name: Shellcheck all scripts
+      # Warnings are failures here. --severity=error alone hid a whole class of
+      # real bugs (unquoted expansions, masked exit codes) behind a green tick.
+      - name: Shellcheck (warnings are failures)
         run: |
-          shellcheck --severity=error \
+          shellcheck --severity=warning \
             create-ram-os.sh \
-            install_os.sh \
             build-in-container.sh \
             initramfs/init \
             deploy/bootstrap-header.sh \
             test-boot.sh
+
+      # install_os.sh still carries SC2155 warnings. It runs under
+      # `set -Eeuo pipefail`, so splitting `local x=$(cmd)` into a declaration
+      # plus an assignment changes behaviour: failures currently masked by
+      # `local` would start aborting the installer. Each one needs to be
+      # reviewed on its own against a real disk, so this file stays at
+      # --severity=error until that is done.
+      - name: Shellcheck install_os.sh (errors only - see note above)
+        run: shellcheck --severity=error install_os.sh
 
   build-and-boot-test:
     runs-on: ubuntu-latest
@@ -40,7 +50,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86
+          sudo apt-get install -y qemu-system-x86 cpio openssh-client
 
       - name: Boot test
         run: ./test-boot.sh

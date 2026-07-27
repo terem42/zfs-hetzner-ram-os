@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         kexec-tools \
         zfsutils-linux \
         parted gdisk util-linux dosfstools e2fsprogs \
+        iproute2 \
         debootstrap debconf \
         gnupg gpgv \
         systemd udev \

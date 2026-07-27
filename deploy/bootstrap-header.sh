@@ -367,8 +367,9 @@ WHIPTAIL_EOF
     
     set +e
     SELECTED=$("$WHIPTAIL_SCRIPT")
-    WHIPTAIL_EXIT=$?
     set -e
+    # A cancelled dialog prints nothing; the empty-$SELECTED check below
+    # already handles that, so the exit status is not needed separately.
     rm -f "$WHIPTAIL_SCRIPT"
 else
     # Text-based fallback when whiptail is not available
@@ -468,8 +469,6 @@ rm -f "$SSH_KEYS_FILE"
 # Write authorized_keys to initramfs
 echo "$AUTHORIZED_KEYS" > "$INITRAMFS_DIR/root/.ssh/authorized_keys"
 chmod 600 "$INITRAMFS_DIR/root/.ssh/authorized_keys"
-# Count non-empty lines as key count
-KEY_COUNT=$(echo "$AUTHORIZED_KEYS" | grep -v '^$' | wc -l)
 echo "[OK] Configured SSH public key for RAM OS access"
 
 # ===== Network Configuration Capture (All Interfaces) =====
@@ -683,6 +682,9 @@ done
 chmod +x "$NETWORK_CONFIG"
 echo "[OK] Captured configuration for $IFACE_COUNT interface(s), $IFACE6_COUNT IPv6 address(es)"
 
+# Primary global IPv4 of this host, for the pre-kexec summary below
+HOST_IP=$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+
 echo ""
 echo "Repacking initramfs with SSH and network configuration..."
 echo "(This may take a moment...)"
@@ -714,7 +716,7 @@ fi
 echo ""
 echo "=== Ready to Boot ==="
 echo "System will reboot into RAM."
-echo "Network: IP will be inherited from this host ($HOST_IP)"
+echo "Network: IP will be inherited from this host (${HOST_IP:-unknown})"
 echo "SSH will be available on port 22 (same IP)."
 echo ""
 printf "Execute kexec now? (y/N): "
