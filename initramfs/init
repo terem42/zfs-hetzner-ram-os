@@ -1,4 +1,9 @@
 #!/bin/busybox sh
+# shellcheck shell=dash
+#
+# Runs under BusyBox ash. ShellCheck has no ash dialect and analyses it as
+# dash, which is close enough and is what it would do anyway - stating it
+# explicitly silences SC2187 on the shellcheck builds that emit it.
 
 # Mount essential filesystems
 mount -t proc proc /proc
