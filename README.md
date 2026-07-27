@@ -28,7 +28,7 @@ RAM OS boots entirely into memory, freeing your server's disks for any operation
 ## 🚀 Features
 
 ### RAM OS Builder (`create-ram-os.sh`)
-- **Self-extracting bundle** - Incredibly compact (~43MB) single executable containing kernel + initramfs
+- **Self-extracting bundle** - Incredibly compact (~58MB) single executable containing kernel + initramfs
 - **Embedded kexec** - Works on servers without kexec-tools installed
 - **SSH key-only access** - No password authentication, maximum security
 - **Interactive key selection** - Choose existing SSH keys or generate new ones at deploy time
