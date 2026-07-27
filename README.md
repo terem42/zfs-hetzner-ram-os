@@ -45,7 +45,7 @@ RAM OS boots entirely into memory, freeing your server's disks for any operation
 | **Shell** | bash, busybox (ash, core utils) |
 | **Editors** | nano |
 | **Monitoring** | htop |
-| **Network** | curl, wget, ip, ifconfig, route |
+| **Network** | curl, wget, ip (iproute2), ifconfig, route |
 | **SSH** | dropbear (server), dbclient (client), ssh-keygen, sftp-server |
 | **ZFS** | zpool, zfs, zdb (full ZFS management suite) |
 | **Storage** | fdisk, parted, gdisk, lsblk |
@@ -53,6 +53,13 @@ RAM OS boots entirely into memory, freeing your server's disks for any operation
 | **Archives** | tar, gzip, zstd, zstdcat, cpio |
 | **Package Mgmt** | debootstrap, dpkg |
 | **Boot** | kexec |
+
+> **No Python, no Perl.** This is a minimal rescue image, so interpreted
+> runtimes are deliberately excluded. That rules out the Python-based ZFS
+> helpers (`arc_summary`, `arcstat`, `dbufstat`, `zilstat`) — the build fails
+> if a staged script needs an interpreter the image does not ship, so they
+> cannot silently reappear as dead weight. `debootstrap` avoids its Perl
+> dependency via the bundled `pkgdetails` helper.
 
 ### ZFS Installation Script (`install_os.sh`)
 - **Interactive disk selection** with whiptail dialogs
@@ -198,6 +205,19 @@ driver) and with e1000e (loaded as a kernel module) — and asserts that ZFS
 loads, DHCP succeeds, and dropbear answers on SSH. CI runs the same test on
 every push and before every release.
 
+Crucially it does not stop at the SSH banner. The test generates a throwaway
+keypair, injects the public key into the image, and then **actually logs in
+over SSH** and runs commands in the booted RAM OS, asserting it gets a root
+shell with a working `zpool` and iproute2 `ip`. It also asserts the negative:
+password authentication must be refused. Without this, the key-only auth path
+— the one thing standing between you and a locked-out server — would never be
+exercised, since the built image deliberately contains no `authorized_keys`
+(keys are injected at deploy time).
+
+The key is injected by prepending a small uncompressed cpio to the compressed
+initramfs, the same concatenation the kernel uses for early microcode, so no
+unpack/repack of the image is needed.
+
 The build itself also runs chroot smoke tests on the assembled initramfs
 (busybox, bash, dropbear, zpool, curl) so missing libraries fail the build
 instead of the boot.
@@ -221,8 +241,9 @@ instead of the boot.
   re-run (a leftover pool from an aborted run is detected and can be
   destroyed on confirmation).
 - **Identity manifest** — a booted RAM OS reports its build in
-  `/etc/ram-os-release`; the full package list is in
-  `/etc/ram-os-packages.txt`.
+  `/etc/ram-os-release`; `/etc/ram-os-packages.txt` lists the packages that
+  provide the image's actual contents, derived from the files staged into the
+  initramfs (not from whatever happened to be installed in the builder).
 
 ## 🔧 Compatibility
 

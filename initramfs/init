@@ -122,7 +122,8 @@ load_modules() {
 
 # Parse kernel command line for IP parameters (ip=<client-ip>::<gateway>:<netmask>:<hostname>:<device>:off)
 parse_cmdline_ip() {
-    local cmdline="$(cat /proc/cmdline)"
+    local cmdline
+    cmdline="$(cat /proc/cmdline)"
     
     # Look for ip= parameter in kernel cmdline
     for param in $cmdline; do
@@ -138,7 +139,8 @@ parse_cmdline_ip() {
 
 # Parse kernel command line for network MAC (netmac=<mac>)
 parse_cmdline_mac() {
-    local cmdline="$(cat /proc/cmdline)"
+    local cmdline
+    cmdline="$(cat /proc/cmdline)"
     
     for param in $cmdline; do
         case "$param" in
@@ -158,10 +160,12 @@ find_iface_by_mac() {
     
     for iface_path in /sys/class/net/*; do
         [ -d "$iface_path" ] || continue
-        local iface=$(basename "$iface_path")
+        local iface
+        iface=$(basename "$iface_path")
         [ "$iface" = "lo" ] && continue
         
-        local mac=$(cat "$iface_path/address" 2>/dev/null)
+        local mac
+        mac=$(cat "$iface_path/address" 2>/dev/null)
         if [ "$mac" = "$target_mac" ]; then
             echo "$iface"
             return 0
